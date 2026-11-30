@@ -19,7 +19,13 @@ export function LoginPage() {
   // If already logged in, redirect directly to appropriate portal
   React.useEffect(() => {
     if (isAuthenticated && user) {
-      navigate(user.role === "basic" ? "/newrequest" : "/", { replace: true });
+      if (user.role === "admin") {
+        navigate("/", { replace: true });
+      } else if (user.role === "owner" || user.redirectUrl) {
+        navigate(user.redirectUrl || "/linked-accounts", { replace: true });
+      } else {
+        navigate("/newrequest", { replace: true });
+      }
     }
   }, [isAuthenticated, user, navigate]);
 
@@ -38,7 +44,13 @@ export function LoginPage() {
         const ssoUser = JSON.parse(decodeURIComponent(ssoUserParam));
         setAuthenticatedUser(ssoUser);
         window.history.replaceState({}, document.title, window.location.pathname);
-        navigate(ssoUser.role === "admin" ? "/" : "/newrequest", { replace: true });
+        if (ssoUser.role === "admin") {
+          navigate("/", { replace: true });
+        } else if (ssoUser.role === "owner" || ssoUser.redirectUrl) {
+          navigate(ssoUser.redirectUrl || "/linked-accounts", { replace: true });
+        } else {
+          navigate("/newrequest", { replace: true });
+        }
       } catch (err) {
         console.error("Failed to parse SSO user payload:", err);
         setSsoError("Failed to complete Single Sign-On session.");
