@@ -467,7 +467,30 @@ export function ResourceInventoryPage() {
                         </td>
 
                         <td className="py-3.5 px-4 font-mono text-slate-600 dark:text-slate-400 max-w-xs truncate text-[11px]">
-                          {item.resourceGroupOrRegion}
+                          <div>{item.resourceGroupOrRegion}</div>
+                          {item.accountOrSubscription && (
+                            <div className="text-[10px] text-muted-foreground mt-0.5 truncate font-sans">
+                              {item.cloud === 'azure' ? (
+                                <Link
+                                  to={`/azure/subscriptions/${encodeURIComponent((item.accountOrSubscriptionId || item.accountOrSubscription).replace(/^\/?subscriptions\//i, ''))}${item.month ? `?month=${encodeURIComponent(item.month)}` : ''}`}
+                                  className="hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors"
+                                  title={`View Subscription: ${item.accountOrSubscription}`}
+                                >
+                                  {item.accountOrSubscription}
+                                </Link>
+                              ) : item.cloud === 'aws' ? (
+                                <Link
+                                  to={`/linked-accounts/${encodeURIComponent(item.accountOrSubscriptionId || item.accountOrSubscription)}?account=account-1${item.month ? `&month=${encodeURIComponent(item.month)}` : ''}`}
+                                  className="hover:text-amber-600 dark:hover:text-amber-400 hover:underline transition-colors"
+                                  title={`View Linked Account: ${item.accountOrSubscription}`}
+                                >
+                                  {item.accountOrSubscription}
+                                </Link>
+                              ) : (
+                                <span>{item.accountOrSubscription}</span>
+                              )}
+                            </div>
+                          )}
                         </td>
 
                         <td className="py-3.5 px-4 text-right font-mono text-slate-500 dark:text-slate-400">

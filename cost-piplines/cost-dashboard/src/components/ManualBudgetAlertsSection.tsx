@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { Link } from "react-router-dom";
 import {
   Card,
   CardHeader,
@@ -27,6 +28,7 @@ import {
   Search,
   ChevronDown,
   Check,
+  ArrowUpRight,
 } from "lucide-react";
 import {
   AZURE_USD_TO_INR_RATE,
@@ -1110,18 +1112,59 @@ export function ManualBudgetAlertsSection({
                             {b.evaluationMonth}
                           </span>
                         </div>
-                        <h4
-                          className="font-bold text-sm text-foreground truncate"
-                          title={b.accountName}
-                        >
-                          {b.accountName}
-                        </h4>
-                        <p
-                          className="text-[11px] font-mono text-muted-foreground truncate"
-                          title={b.accountId}
-                        >
-                          {b.accountId}
-                        </p>
+                        {(() => {
+                          let detailHref: string | undefined;
+                          if (b.cloudProvider === "aws") {
+                            const parentParam = b.parentAccountId ? `?account=${encodeURIComponent(b.parentAccountId)}` : "";
+                            const monthParam = b.evaluationMonth ? `${parentParam ? "&" : "?"}month=${encodeURIComponent(b.evaluationMonth)}` : "";
+                            detailHref = `/linked-accounts/${encodeURIComponent(b.accountId || b.accountName)}${parentParam}${monthParam}`;
+                          } else if (b.cloudProvider === "azure") {
+                            const clean = (b.accountId || "").replace(/^\/?subscriptions\//i, "");
+                            const monthParam = b.evaluationMonth ? `?month=${encodeURIComponent(b.evaluationMonth)}` : "";
+                            const nameParam = b.accountName ? `${monthParam ? "&" : "?"}name=${encodeURIComponent(b.accountName)}` : "";
+                            detailHref = `/azure/subscriptions/${encodeURIComponent(clean)}${monthParam}${nameParam}`;
+                          } else if (b.cloudProvider === "gcp") {
+                            detailHref = "/gcp/projects";
+                          }
+
+                          return (
+                            <>
+                              {detailHref ? (
+                                <Link
+                                  to={detailHref}
+                                  className="font-bold text-sm text-foreground hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors truncate inline-flex items-center gap-1 group/link cursor-pointer max-w-full"
+                                  title={`View ${b.accountName} details`}
+                                >
+                                  <span className="truncate">{b.accountName}</span>
+                                  <ArrowUpRight className="w-3.5 h-3.5 opacity-0 group-hover/link:opacity-100 transition-opacity shrink-0 text-indigo-500" />
+                                </Link>
+                              ) : (
+                                <h4
+                                  className="font-bold text-sm text-foreground truncate"
+                                  title={b.accountName}
+                                >
+                                  {b.accountName}
+                                </h4>
+                              )}
+                              {detailHref ? (
+                                <Link
+                                  to={detailHref}
+                                  className="text-[11px] font-mono text-muted-foreground hover:text-indigo-500 truncate block transition-colors"
+                                  title={`Account ID: ${b.accountId}`}
+                                >
+                                  {b.accountId}
+                                </Link>
+                              ) : (
+                                <p
+                                  className="text-[11px] font-mono text-muted-foreground truncate"
+                                  title={b.accountId}
+                                >
+                                  {b.accountId}
+                                </p>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">

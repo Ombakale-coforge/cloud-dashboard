@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { azureUsdToInr, formatAzureUsd } from "@/lib/azureCurrency";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -472,9 +473,18 @@ export function AzureAlertsSection({ selectedMonth }: { selectedMonth?: string }
                                                     >
                                                         {item.severity}
                                                     </span>
-                                                    <span className="font-semibold text-sm text-foreground truncate max-w-md">
-                                                        {entityTitle}
-                                                    </span>
+                                                    {item.subscriptionName ? (
+                                                        <Link
+                                                            to={`/azure/subscriptions/${encodeURIComponent(item.subscriptionName.replace(/^\/?subscriptions\//i, ""))}${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                                                            className="font-semibold text-sm text-foreground hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors truncate max-w-md"
+                                                        >
+                                                            {entityTitle}
+                                                        </Link>
+                                                    ) : (
+                                                        <span className="font-semibold text-sm text-foreground truncate max-w-md">
+                                                            {entityTitle}
+                                                        </span>
+                                                    )}
                                                     <span className="text-[11px] text-muted-foreground font-mono">
                                                         ({item.alertType.replaceAll("_", " ")})
                                                     </span>
@@ -485,7 +495,15 @@ export function AzureAlertsSection({ selectedMonth }: { selectedMonth?: string }
                                                         <span>Service: <strong className="text-foreground">{item.service}</strong></span>
                                                     )}
                                                     {item.subscriptionName && (
-                                                        <span>Sub: <strong className="text-foreground">{item.subscriptionName}</strong></span>
+                                                        <span>
+                                                            Sub:{" "}
+                                                            <Link
+                                                                to={`/azure/subscriptions/${encodeURIComponent(item.subscriptionName.replace(/^\/?subscriptions\//i, ""))}${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                                                                className="font-bold text-foreground hover:text-sky-600 dark:hover:text-sky-400 hover:underline"
+                                                            >
+                                                                {item.subscriptionName}
+                                                            </Link>
+                                                        </span>
                                                     )}
                                                     {item.resourceGroup && (
                                                         <span>RG: <strong className="text-foreground">{item.resourceGroup}</strong></span>

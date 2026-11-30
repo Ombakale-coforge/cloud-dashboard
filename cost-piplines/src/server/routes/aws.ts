@@ -596,17 +596,72 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'budgets_overview': {
-        const records = await prisma.awsBudgetOverview.findMany({
-          where: { reportRunId },
-          orderBy: { id: 'asc' },
-        });
+        const [records, linkedAccounts] = await Promise.all([
+          prisma.awsBudgetOverview.findMany({
+            where: { reportRunId },
+            orderBy: { id: 'asc' },
+          }),
+          prisma.awsLinkedAccount.findMany({
+            where: { accountId: accountContext.account.id },
+          }),
+        ]);
+
+        const metaTokens = new Set([
+          'csa', 'dap', 'gbl', 'ind', 'us', 'uk', 'eu', 'apac', 'bfs', 'ins', 'tvl', 'oth',
+          'prod', 'prd', 'dev', 'uat', 'poc', 'np', 'nonprod', 'test', 'qa', 'stg', 'dr', 'aws',
+          'cof', 'practice',
+        ]);
+        const normalize = (s: string) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const getTokens = (s: string) =>
+          String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 0);
+        const getCore = (s: string) => {
+          const tokens = getTokens(s);
+          const core = tokens.filter((t) => !metaTokens.has(t));
+          return (core.length > 0 ? core : tokens).join('');
+        };
+
+        const matchAccount = (budgetName: string) => {
+          const bNameNorm = normalize(budgetName);
+          const bTokens = getTokens(budgetName);
+          const bSorted = [...bTokens].sort().join('|');
+          const bCore = getCore(budgetName);
+
+          let matched = linkedAccounts.find((la) => {
+            const accNorm = normalize(la.name || '');
+            const accTokens = getTokens(la.name || '');
+            return (
+              (accNorm.length > 0 &&
+                (accNorm === bNameNorm ||
+                  accNorm.includes(bNameNorm) ||
+                  bNameNorm.includes(accNorm) ||
+                  bNameNorm.includes(la.linkedAccountId))) ||
+              (accTokens.length > 0 && [...accTokens].sort().join('|') === bSorted)
+            );
+          });
+
+          if (!matched && bCore.length >= 3) {
+            const candidates = linkedAccounts.filter((la) => {
+              const aCore = getCore(la.name || '');
+              return (
+                aCore.length >= 3 &&
+                (aCore === bCore ||
+                  (aCore.length >= 4 && bCore.length >= 4 && (aCore.includes(bCore) || bCore.includes(aCore))))
+              );
+            });
+            if (candidates.length > 0) {
+              matched = candidates.sort((a, b) => {
+                const aShared = bTokens.filter((t) => getTokens(a.name || '').includes(t)).length;
+                const bShared = bTokens.filter((t) => getTokens(b.name || '').includes(t)).length;
+                return bShared - aShared;
+              })[0];
+            }
+          }
+          return matched;
+        };
 
         const latestMonth = run.currentMonth || '';
         if (targetMonth && targetMonth.match(/^\d{4}-\d{2}$/) && targetMonth !== latestMonth) {
-          const [linkedAccounts, targetMonthCosts, latestMonthCosts, monthlyTotals] = await Promise.all([
-            prisma.awsLinkedAccount.findMany({
-              where: { accountId: accountContext.account.id },
-            }),
+          const [targetMonthCosts, latestMonthCosts, monthlyTotals] = await Promise.all([
             prisma.awsCostByLinkedAccount.findMany({
               where: { reportRunId, month: targetMonth },
             }),
@@ -636,61 +691,12 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           const latestTotal = latestTotalRec ? Number(latestTotalRec.totalCost) : 0;
           const orgMonthRatio = latestTotal > 0 ? targetTotal / latestTotal : 1;
 
-          const metaTokens = new Set([
-            'csa', 'dap', 'gbl', 'ind', 'us', 'uk', 'eu', 'apac', 'bfs', 'ins', 'tvl', 'oth',
-            'prod', 'prd', 'dev', 'uat', 'poc', 'np', 'nonprod', 'test', 'qa', 'stg', 'dr', 'aws',
-          ]);
-          const normalize = (s: string) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-          const getTokens = (s: string) =>
-            String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 0);
-          const getCore = (s: string) => {
-            const tokens = getTokens(s);
-            const core = tokens.filter((t) => !metaTokens.has(t));
-            return (core.length > 0 ? core : tokens).join('');
-          };
-
           const mappedForMonth = records.map((r) => {
-            const bNameNorm = normalize(r.budgetName);
-            const bTokens = getTokens(r.budgetName);
-            const bSorted = [...bTokens].sort().join('|');
-            const bCore = getCore(r.budgetName);
             const latestBudgetUsed = Number(r.currentUsed);
             const limit = Number(r.limitAmount);
+            let matchedAcc = matchAccount(r.budgetName);
 
-            // 1. Direct normalized or ID match, or exact sorted tokens match (e.g. CSA-Backup-PROD <-> Backup-PROD-CSA)
-            let matchedAcc = linkedAccounts.find((la) => {
-              const accNorm = normalize(la.name || '');
-              const accTokens = getTokens(la.name || '');
-              return (
-                (accNorm.length > 0 &&
-                  (accNorm === bNameNorm ||
-                    accNorm.includes(bNameNorm) ||
-                    bNameNorm.includes(accNorm) ||
-                    bNameNorm.includes(la.linkedAccountId))) ||
-                (accTokens.length > 0 && [...accTokens].sort().join('|') === bSorted)
-              );
-            });
-
-            // 2. Core workload match (e.g. CSA - MobileKotlin1-PoC <-> MobileKotlin1-PoC-CSA)
-            if (!matchedAcc && bCore.length >= 3) {
-              const candidates = linkedAccounts.filter((la) => {
-                const aCore = getCore(la.name || '');
-                return (
-                  aCore.length >= 3 &&
-                  (aCore === bCore ||
-                    (aCore.length >= 4 && bCore.length >= 4 && (aCore.includes(bCore) || bCore.includes(aCore))))
-                );
-              });
-              if (candidates.length > 0) {
-                matchedAcc = candidates.sort((a, b) => {
-                  const aShared = bTokens.filter((t) => getTokens(a.name || '').includes(t)).length;
-                  const bShared = bTokens.filter((t) => getTokens(b.name || '').includes(t)).length;
-                  return bShared - aShared;
-                })[0];
-              }
-            }
-
-            // 3. Fallback: match by exact latest-month spend if > 0
+            // Fallback: match by exact latest-month spend if > 0
             if (!matchedAcc && latestBudgetUsed > 0) {
               for (const [accId, latestAccCost] of latestCostByAccount.entries()) {
                 if (Math.abs(latestAccCost - latestBudgetUsed) < 0.05) {
@@ -721,6 +727,8 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
 
             return {
               'Budget Name': r.budgetName,
+              'Account ID': matchedAcc?.linkedAccountId || '',
+              'Linked Account': matchedAcc?.name || r.budgetName,
               'Budget Limit': limit,
               'Limit': limit,
               'Current Spend': used,
@@ -737,17 +745,22 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
         }
 
         const mapped = records
-          .map((r) => ({
-            'Budget Name': r.budgetName,
-            'Budget Limit': Number(r.limitAmount),
-            'Limit': Number(r.limitAmount),
-            'Current Spend': Number(r.currentUsed),
-            'Current Used': Number(r.currentUsed),
-            'Forecasted Spend': r.forecastedSpend !== null ? Number(r.forecastedSpend) : '',
-            'Current vs Budget %': Number(r.currentVsBudgetPercent),
-            'Threshold Status': r.thresholdStatus,
-            'Health Status': r.healthStatus,
-          }))
+          .map((r) => {
+            const matchedAcc = matchAccount(r.budgetName);
+            return {
+              'Budget Name': r.budgetName,
+              'Account ID': matchedAcc?.linkedAccountId || '',
+              'Linked Account': matchedAcc?.name || r.budgetName,
+              'Budget Limit': Number(r.limitAmount),
+              'Limit': Number(r.limitAmount),
+              'Current Spend': Number(r.currentUsed),
+              'Current Used': Number(r.currentUsed),
+              'Forecasted Spend': r.forecastedSpend !== null ? Number(r.forecastedSpend) : '',
+              'Current vs Budget %': Number(r.currentVsBudgetPercent),
+              'Threshold Status': r.thresholdStatus,
+              'Health Status': r.healthStatus,
+            };
+          })
           .sort((a, b) => b['Current Used'] - a['Current Used'] || b.Limit - a.Limit);
         return res.json(mapped);
       }
@@ -1183,7 +1196,142 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
     }
     const { linkedAccountId } = req.params;
     const accountParam = req.query.account || 'account-1';
-    const accountContext = await getLatestRunForAccount(accountParam);
+
+    const metaTokens = new Set([
+      'csa', 'dap', 'gbl', 'ind', 'us', 'uk', 'eu', 'apac', 'bfs', 'ins', 'tvl', 'oth',
+      'prod', 'prd', 'dev', 'uat', 'poc', 'np', 'nonprod', 'test', 'qa', 'stg', 'dr', 'aws',
+      'cof', 'practice',
+    ]);
+    const normalize = (s: string) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const getTokens = (s: string) =>
+      String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 0);
+    const getCore = (s: string) => {
+      const tokens = getTokens(s);
+      const core = tokens.filter((t) => !metaTokens.has(t));
+      return (core.length > 0 ? core : tokens).join('');
+    };
+
+    const targetParam = linkedAccountId.trim();
+    const targetNorm = normalize(targetParam);
+    const targetTokens = getTokens(targetParam);
+    const targetSorted = [...targetTokens].sort().join('|');
+    const targetCore = getCore(targetParam);
+    const is12Digit = /^\d{12}$/.test(targetParam);
+
+    let initialContext = await getLatestRunForAccount(accountParam);
+    const allAwsAccounts = await prisma.awsAccount.findMany({ where: { isActive: true } });
+    const allLinkedAccounts = await prisma.awsLinkedAccount.findMany({
+      include: { account: true },
+    });
+
+    // 1. Direct match by 12-digit ID
+    let matched = allLinkedAccounts.find((la) => la.linkedAccountId === targetParam);
+
+    // 2. Exact name match (case-insensitive)
+    if (!matched) {
+      matched = allLinkedAccounts.find((la) => la.name?.toLowerCase().trim() === targetParam.toLowerCase());
+    }
+
+    // 3. Direct normalized match
+    if (!matched && targetNorm.length > 0) {
+      matched = allLinkedAccounts.find((la) => {
+        const laNorm = normalize(la.name || '');
+        return laNorm.length > 0 && (laNorm === targetNorm || la.linkedAccountId === targetNorm);
+      });
+    }
+
+    // 4. Tokens sort match (e.g. CSA-Backup-PROD <-> Backup-PROD-CSA)
+    if (!matched && targetSorted.length > 0) {
+      matched = allLinkedAccounts.find((la) => {
+        const laTokens = getTokens(la.name || '');
+        return laTokens.length > 0 && [...laTokens].sort().join('|') === targetSorted;
+      });
+    }
+
+    // 5. Core workload match (e.g. practice-coforge-testlab <-> Coforge Testlab, practice-ai-coe <-> AI CoE, cof-dnacoe <-> DnACOE)
+    if (!matched && targetCore.length >= 3) {
+      const candidates = allLinkedAccounts.filter((la) => {
+        const aCore = getCore(la.name || '');
+        return (
+          aCore.length >= 3 &&
+          (aCore === targetCore ||
+            (aCore.length >= 4 && targetCore.length >= 4 && (aCore.includes(targetCore) || targetCore.includes(aCore))))
+        );
+      });
+      if (candidates.length > 0) {
+        matched = candidates.sort((a, b) => {
+          const aShared = targetTokens.filter((t) => getTokens(a.name || '').includes(t)).length;
+          const bShared = targetTokens.filter((t) => getTokens(b.name || '').includes(t)).length;
+          return bShared - aShared;
+        })[0];
+      }
+    }
+
+    // 6. Match against budget overview tables
+    if (!matched) {
+      const allBudgets = await prisma.awsBudgetOverview.findMany({
+        where: {
+          OR: [
+            { budgetName: targetParam },
+            { budgetName: { contains: targetCore.slice(0, 10) } },
+          ],
+        },
+      });
+      for (const b of allBudgets) {
+        const bCore = getCore(b.budgetName);
+        if (bCore === targetCore || (targetCore.length >= 4 && bCore.includes(targetCore))) {
+          const cand = allLinkedAccounts.find((la) => {
+            const aCore = getCore(la.name || '');
+            return aCore.length >= 3 && (aCore === bCore || aCore.includes(bCore) || bCore.includes(aCore));
+          });
+          if (cand) {
+            matched = cand;
+            break;
+          }
+        }
+      }
+    }
+
+    // 7. Check AWS Organizations metadata across all configured accounts
+    if (!matched) {
+      for (const acc of allAwsAccounts) {
+        const meta = await getOrgAccountsMetadata(acc.configId);
+        for (const [id, m] of meta.entries()) {
+          const mNorm = normalize(m.name || '');
+          const mCore = getCore(m.name || '');
+          if (
+            id === targetParam ||
+            (mNorm.length > 0 && (mNorm === targetNorm || mCore === targetCore))
+          ) {
+            matched = {
+              id: 0,
+              accountId: acc.id,
+              linkedAccountId: id,
+              name: m.name || id,
+              status: m.status || 'ACTIVE',
+              email: m.email || null,
+              firstSeenAt: m.joinedTimestamp ? new Date(m.joinedTimestamp) : null,
+              lastSeenAt: null,
+              account: acc,
+            } as any;
+            break;
+          }
+        }
+        if (matched) break;
+      }
+    }
+
+    // Auto-switch to matched root account context if detected!
+    let accountContext = initialContext;
+    if (matched?.account?.configId) {
+      const matchedContext = await getLatestRunForAccount(matched.account.configId);
+      if (matchedContext && matchedContext.run) {
+        accountContext = matchedContext;
+      }
+    }
+    if (!accountContext || !accountContext.run) {
+      accountContext = (await getLatestRunForAccount('account-1')) || (await getLatestRunForAccount('account-2'));
+    }
     if (!accountContext || !accountContext.run) {
       return res.status(404).json({ error: 'NO_RUN_FOUND' });
     }
@@ -1194,19 +1342,9 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
       ? String(req.query.month).trim()
       : (run.currentMonth || '');
 
-    // 1. Account Directory Info
-    const dirInfo = await prisma.awsLinkedAccount.findFirst({
-      where: {
-        accountId: account.id,
-        OR: [
-          { linkedAccountId },
-          { name: linkedAccountId },
-        ],
-      },
-    });
-
-    const accountName = dirInfo?.name || linkedAccountId;
-    const cleanAccountId = dirInfo?.linkedAccountId || linkedAccountId;
+    const dirInfo = matched || null;
+    const accountName = dirInfo?.name || targetParam;
+    const cleanAccountId = dirInfo?.linkedAccountId || (is12Digit ? targetParam : targetParam);
     const status = dirInfo?.status || 'ACTIVE';
 
     // 2. 6-Month Spend History from DB
@@ -1454,6 +1592,27 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
           available: false,
           error: awsErr.message,
         };
+      }
+    }
+
+    // Live Cost Explorer fallback: if DB cost is 0, pull from live AWS Cost Explorer
+    if (currentSpend === 0 && liveAwsData?.services?.length > 0) {
+      const liveCurrent = liveAwsData.services.reduce((sum: number, s: any) => sum + (s.cost || 0), 0);
+      const livePrev = liveAwsData.services.reduce((sum: number, s: any) => sum + (s.previousCost || 0), 0);
+      if (liveCurrent > 0) {
+        currentSpend = Number(liveCurrent.toFixed(2));
+        previousSpend = Number(livePrev.toFixed(2));
+        const diff = currentSpend - previousSpend;
+        momChange = previousSpend > 0 ? Number(((diff / previousSpend) * 100).toFixed(1)) : 0;
+      }
+    }
+
+    if (monthlyTrend.length === 0 && (currentSpend > 0 || previousSpend > 0)) {
+      if (previousSpend > 0 && prevMonthStr) {
+        monthlyTrend.push({ month: prevMonthStr, cost: previousSpend });
+      }
+      if (currentSpend > 0 && targetMonth) {
+        monthlyTrend.push({ month: targetMonth, cost: currentSpend });
       }
     }
 

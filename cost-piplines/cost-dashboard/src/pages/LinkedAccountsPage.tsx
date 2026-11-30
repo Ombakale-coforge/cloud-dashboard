@@ -1067,9 +1067,12 @@ export function LinkedAccountsPage() {
                         <TableCell className="py-3 px-4">
                           <div className="flex flex-col">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-xs text-foreground">
+                              <Link
+                                to={`/linked-accounts/${encodeURIComponent(acc.linkedAccountId || "")}?account=${encodeURIComponent(selectedAwsAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                                className="font-semibold text-xs text-foreground hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors"
+                              >
                                 {acc.accountName}
-                              </span>
+                              </Link>
                               {acc.isCreatedCurrentWeek && (
                                 <Badge className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 text-[9px] px-1.5 py-0 font-bold">
                                   NEW THIS WEEK
@@ -1077,7 +1080,12 @@ export function LinkedAccountsPage() {
                               )}
                             </div>
                             <div className="flex items-center gap-1.5 mt-0.5 text-muted-foreground text-[11px] font-mono">
-                              <span>{acc.linkedAccountId}</span>
+                              <Link
+                                to={`/linked-accounts/${encodeURIComponent(acc.linkedAccountId || "")}?account=${encodeURIComponent(selectedAwsAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                                className="hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors"
+                              >
+                                {acc.linkedAccountId}
+                              </Link>
                               <button
                                 onClick={() => copyToClipboard(acc.linkedAccountId)}
                                 title="Copy Account ID"

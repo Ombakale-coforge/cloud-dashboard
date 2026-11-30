@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import {
   Table,
@@ -50,13 +51,14 @@ export function OrganizationGovernanceSection({
   const [summary, setSummary] = useState<GovernanceSummary | null>(null);
   const [accountsForMonth, setAccountsForMonth] = useState<AccountSpendInfo[]>([]);
 
+  const currentAccount = useMemo(() => {
+    const match = basePath.match(/accounts\/([^/]+)/);
+    return match ? match[1] : "account-1";
+  }, [basePath]);
+
   useEffect(() => {
     let active = true;
-    let account = "account-1";
-    const accountMatch = basePath.match(/accounts\/([^/]+)/);
-    if (accountMatch) {
-      account = accountMatch[1];
-    }
+    let account = currentAccount;
 
     const monthParam = selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : "";
     const apiUrl = `/api/aws/dataset/governance_summary?account=${encodeURIComponent(account)}${monthParam}`;
@@ -294,13 +296,20 @@ export function OrganizationGovernanceSection({
                             {idx + 1}
                           </TableCell>
                           <TableCell className="py-2.5">
-                            <div className="font-semibold text-xs truncate max-w-[220px]" title={acc.name}>
+                            <Link
+                              to={`/linked-accounts/${encodeURIComponent(acc.id)}?account=${encodeURIComponent(currentAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                              className="font-semibold text-xs truncate max-w-[220px] hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors block"
+                              title={acc.name}
+                            >
                               {acc.name}
-                            </div>
+                            </Link>
                             <div className="flex items-center gap-1.5 mt-0.5">
-                              <span className="text-[10px] text-muted-foreground font-mono">
+                              <Link
+                                to={`/linked-accounts/${encodeURIComponent(acc.id)}?account=${encodeURIComponent(currentAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                                className="text-[10px] text-muted-foreground font-mono hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors"
+                              >
                                 {acc.id}
-                              </span>
+                              </Link>
                               <Badge
                                 variant="secondary"
                                 className={`text-[9px] px-1 py-0 border ${
@@ -422,12 +431,19 @@ export function OrganizationGovernanceSection({
                     paginatedUnbudgeted.map((a, i) => (
                       <TableRow key={i} className="hover:bg-muted/30">
                         <TableCell className="py-2.5">
-                          <div className="font-semibold text-xs truncate max-w-[220px]" title={a["Account Name"]}>
+                          <Link
+                            to={`/linked-accounts/${encodeURIComponent(a["Account ID"])}?account=${encodeURIComponent(currentAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                            className="font-semibold text-xs truncate max-w-[220px] hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors block"
+                            title={a["Account Name"]}
+                          >
                             {a["Account Name"]}
-                          </div>
-                          <div className="text-[10px] text-muted-foreground font-mono">
+                          </Link>
+                          <Link
+                            to={`/linked-accounts/${encodeURIComponent(a["Account ID"])}?account=${encodeURIComponent(currentAccount)}${selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                            className="text-[10px] text-muted-foreground font-mono hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors block"
+                          >
                             {a["Account ID"]}
-                          </div>
+                          </Link>
                         </TableCell>
                         <TableCell className="py-2.5 w-[120px] hidden sm:table-cell">
                           <span className="text-xs text-muted-foreground truncate block max-w-[130px]" title={a["Top Cost Driver"]}>
