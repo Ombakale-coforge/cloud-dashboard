@@ -375,7 +375,15 @@ async function resolveAwsAccountsUsage(targetMonth?: string): Promise<CloudAccou
 
 async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAccountUsageInfo[]> {
   let records: Array<{ month: string; subscription: string; cost: number }> = [];
-  let budgets: Array<{ subscriptionId: string; subscriptionName?: string | null; status: string }> = [];
+  let budgets: Array<{
+    subscriptionId: string;
+    subscriptionName?: string | null;
+    status: string;
+    amount?: any;
+    endDate?: Date | null;
+  }> = [];
+  const realSubIdByName = new Map<string, string>();
+  const existingUsageKeys = new Set<string>();
 
   if (prisma) {
     try {
@@ -387,15 +395,35 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
         latestRun = await prisma.azureReportRun.findFirst({ orderBy: { id: 'desc' } });
       }
       if (latestRun) {
-        const [subRecords, subBudgets] = await Promise.all([
+        const [subRecords, subBudgets, usageSubRows] = await Promise.all([
           prisma.azureReportBySubscription.findMany({
             where: { reportRunId: latestRun.id },
             orderBy: { cost: 'desc' },
           }),
           prisma.azureSubscriptionBudget.findMany(),
+          prisma.azureUsageRecord.findMany({
+            where: {
+              isDuplicateOfEarlierRow: false,
+              isSupersededByLaterRow: false,
+              OR: [{ ingestionRunId: null }, { ingestionRun: { status: 'success' } }],
+            },
+            select: { subscriptionId: true, subscriptionName: true },
+            distinct: ['subscriptionId', 'subscriptionName'],
+          }),
         ]);
         records = subRecords.map((r) => ({ month: r.month, subscription: r.subscription, cost: Number(r.cost) }));
         budgets = subBudgets;
+        for (const u of usageSubRows) {
+          if (!u.subscriptionId || u.subscriptionId === 'unknown') continue;
+          existingUsageKeys.add(u.subscriptionId.trim().toLowerCase());
+          if (u.subscriptionName) {
+            const nk = u.subscriptionName.trim().toLowerCase();
+            existingUsageKeys.add(nk);
+            if (!realSubIdByName.has(nk)) {
+              realSubIdByName.set(nk, u.subscriptionId);
+            }
+          }
+        }
       }
     } catch (err: any) {
       console.warn('[AccountBudgetService] Azure report DB query failed:', err.message);
@@ -424,16 +452,35 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
   const prevMonth = getPreviousMonth(effectiveMonth);
 
   const subNames = [...new Set(records.map((r) => r.subscription))];
-  const budgetMap = new Map(budgets.map((b) => [(b.subscriptionName || b.subscriptionId).toLowerCase(), b]));
-
-  for (const b of budgets) {
-    const bName = b.subscriptionName || b.subscriptionId;
-    if (bName && !subNames.some((n) => n.toLowerCase() === bName.toLowerCase())) {
-      subNames.push(bName);
-    }
+  for (const n of subNames) {
+    existingUsageKeys.add(n.trim().toLowerCase());
   }
 
-  const defaultGuid = '264a9a65-67ad-4a39-b124-c41d21aee101';
+  const budgetSubIdByName = new Map<string, string>();
+  const now = new Date();
+  for (const b of budgets) {
+    if (b.subscriptionName && b.subscriptionId) {
+      const nk = b.subscriptionName.trim().toLowerCase();
+      if (!budgetSubIdByName.has(nk)) budgetSubIdByName.set(nk, b.subscriptionId);
+    }
+    const isActive =
+      b.status === 'BUDGETED' &&
+      Number(b.amount || 0) > 0 &&
+      (!b.endDate || new Date(b.endDate) >= now);
+    if (!isActive) continue;
+
+    const nameKey = (b.subscriptionName || '').trim().toLowerCase();
+    const idKey = b.subscriptionId.trim().toLowerCase();
+    if ((nameKey && existingUsageKeys.has(nameKey)) || existingUsageKeys.has(idKey)) {
+      continue;
+    }
+    const bName = b.subscriptionName || b.subscriptionId;
+    if (bName) {
+      subNames.push(bName);
+      if (nameKey) existingUsageKeys.add(nameKey);
+      existingUsageKeys.add(idKey);
+    }
+  }
 
   const accounts: CloudAccountUsageInfo[] = subNames.map((name, idx) => {
     const currRec = records.find((r) => r.subscription === name && r.month === effectiveMonth);
@@ -443,8 +490,11 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
     const momChangePercent =
       previousSpend > 0 ? Number((((currentSpend - previousSpend) / previousSpend) * 100).toFixed(1)) : 0;
 
-    const matchedBudget = budgetMap.get(name.toLowerCase());
-    const subId = matchedBudget?.subscriptionId || (idx === 0 ? defaultGuid : `sub-${idx + 1}`);
+    const nameKey = name.trim().toLowerCase();
+    const subId =
+      realSubIdByName.get(nameKey) ||
+      budgetSubIdByName.get(nameKey) ||
+      (name.startsWith('/subscriptions/') ? name : `sub-${idx + 1}`);
 
     const baseSpend = previousSpend > 0 ? previousSpend : currentSpend;
     const suggestedBudget = round2(baseSpend > 0 ? baseSpend * 1.05 : 100);

@@ -277,20 +277,59 @@ router.get('/', async (req: Request, res: Response) => {
         if (latestAzureRun) {
           const runId = latestAzureRun.id;
 
-          const topResources = await prisma.azureReportTopResources.findMany({
-            where: {
-              reportRunId: runId,
-              ...(targetMonth ? { month: targetMonth } : {}),
-            },
-            orderBy: { cost: 'desc' },
-            take: 300,
-          });
+          let effectiveMonth = targetMonth;
+          if (!effectiveMonth) {
+            const latestTotal = await prisma.azureReportMonthlyTotals.findFirst({
+              where: { reportRunId: runId },
+              orderBy: { month: 'desc' },
+            });
+            effectiveMonth = latestTotal?.month || null;
+          }
 
-          const subs = await prisma.azureReportBySubscription.findMany({
-            where: { reportRunId: runId },
-            distinct: ['subscription'],
-          });
-          const defaultSubName = subs[0]?.subscription || 'Primary Subscription';
+          let prevMonth: string | null = null;
+          if (effectiveMonth && /^\d{4}-\d{2}$/.test(effectiveMonth)) {
+            const [y, m] = effectiveMonth.split('-').map(Number);
+            const prevDate = new Date(Date.UTC(y, m - 2, 1));
+            prevMonth = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+          }
+
+          const [topResources, prevResources, rgSubs] = await Promise.all([
+            prisma.azureReportTopResources.findMany({
+              where: {
+                reportRunId: runId,
+                ...(effectiveMonth ? { month: effectiveMonth } : {}),
+              },
+              orderBy: { cost: 'desc' },
+              take: 300,
+            }),
+            prevMonth
+              ? prisma.azureReportTopResources.findMany({
+                  where: { reportRunId: runId, month: prevMonth },
+                })
+              : Promise.resolve([]),
+            prisma.azureReportByResourceGroup.findMany({
+              where: {
+                reportRunId: runId,
+                ...(effectiveMonth ? { month: effectiveMonth } : {}),
+              },
+              orderBy: { cost: 'desc' },
+            }),
+          ]);
+
+          const prevCostMap = new Map<string, number>();
+          for (const pr of prevResources) {
+            const key = `${(pr.resourceName || '').toLowerCase()}|${(pr.resourceGroup || '').toLowerCase()}|${(pr.service || '').toLowerCase()}`;
+            const prevUsd = Number(convertAzureInrToUsd(Number(pr.cost), 'INR').toFixed(2));
+            prevCostMap.set(key, Number(((prevCostMap.get(key) || 0) + prevUsd).toFixed(2)));
+          }
+
+          const rgToSubMap = new Map<string, string>();
+          for (const rg of rgSubs) {
+            const rgKey = (rg.resourceGroup || '').toLowerCase();
+            if (rgKey && !rgToSubMap.has(rgKey)) {
+              rgToSubMap.set(rgKey, rg.subscription);
+            }
+          }
 
           topResources.forEach((r, idx) => {
             const resName = r.resourceName || 'Unnamed Azure Resource';
@@ -298,8 +337,11 @@ router.get('/', async (req: Request, res: Response) => {
               azureLiveMap.get(resName.toLowerCase()) ||
               azureLiveMap.get((r.resourceGroup || '').toLowerCase());
             const currentCost = Number(convertAzureInrToUsd(Number(r.cost), 'INR').toFixed(2));
-            const prevCost = Number((currentCost * 0.94).toFixed(2));
+            const prevKey = `${resName.toLowerCase()}|${(r.resourceGroup || '').toLowerCase()}|${(r.service || '').toLowerCase()}`;
+            const prevCost = prevCostMap.get(prevKey) ?? 0;
             const momChange = prevCost > 0 ? Number((((currentCost - prevCost) / prevCost) * 100).toFixed(1)) : 0;
+            const subName =
+              rgToSubMap.get((r.resourceGroup || '').toLowerCase()) || 'Unassigned Subscription';
 
             inventory.push({
               id: `azure-${r.id || idx}`,
@@ -307,8 +349,8 @@ router.get('/', async (req: Request, res: Response) => {
               cloud: 'azure',
               service: r.service || 'Cloud Service',
               resourceGroupOrRegion: r.resourceGroup || 'Default RG',
-              accountOrSubscription: defaultSubName,
-              accountOrSubscriptionId: defaultSubName,
+              accountOrSubscription: subName,
+              accountOrSubscriptionId: subName,
               month: r.month,
               cost: currentCost,
               previousCost: prevCost,

@@ -293,9 +293,7 @@ export function AzureSubscriptionDetailPage() {
     let list = liveAzure.services.map((s, idx) => {
       const currentCost = Number(s.cost);
       const prevCost =
-        s.previousCost !== undefined
-          ? Number(s.previousCost)
-          : Number((currentCost * 0.94).toFixed(2));
+        s.previousCost !== undefined ? Number(s.previousCost) : 0;
       const momChange =
         s.momChangePercent !== undefined
           ? Number(s.momChangePercent)
