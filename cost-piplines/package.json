@@ -27,8 +27,6 @@
     "budgets:daily": "tsx src/send_daily_budget_emails.ts",
     "budgets:evaluate": "tsx src/send_daily_budget_emails.ts --thresholds",
     "test:report": "tsx src/azure_cost_report/self-check.ts",
-    "alert:azure": "tsx src/alerts/index.ts",
-    "test:alerts": "tsx src/alerts/self-check.ts",
     "alerts:burst": "tsx src/send_azure_daily_burst_alerts.ts",
     "alerts:burst:preview": "tsx src/send_azure_daily_burst_alerts.ts --dry-run",
     "test:burst": "tsx src/server/services/azureDailyBurstService.self-check.ts",

@@ -13,7 +13,7 @@ import { convertAzureInrToUsd, getAzureUsdToInrRate } from '../../utils/azureCur
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../../..');
-const LOG_DIR = path.resolve(__dirname, '../../alerts/logs');
+const LOG_DIR = path.resolve(ROOT_DIR, 'logs', 'email-previews');
 const FALLBACK_JSON_PATH = path.resolve(ROOT_DIR, 'data', 'cloud_account_budgets.json');
 
 export type CloudProvider = 'aws' | 'azure' | 'gcp';

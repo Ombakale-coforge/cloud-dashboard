@@ -117,14 +117,6 @@ export function buildSeedPlan(opts: SeedOptions): SeedStep[] {
         kind: 'script',
         scriptPath: 'src/azure_cost_report/index.ts',
         requiredEnv: ['DATABASE_URL'],
-      },
-      {
-        id: 'azure-alerts-preview',
-        label: 'Evaluate Azure Cost & Meter Budget Alerts -> azure_cost_alerts',
-        kind: 'script',
-        scriptPath: 'src/alerts/index.ts',
-        args: ['--preview'],
-        requiredEnv: ['DATABASE_URL'],
       }
     );
   }
@@ -240,16 +232,14 @@ export function runSelfCheck(): void {
       'azure-focus-ingest',
       'azure-budgets-sync',
       'azure-cost-report',
-      'azure-alerts-preview',
     ],
     'Default plan must include auth, AWS live, and ordered Azure steps'
   );
 
-  // Dependency order: Azure FOCUS ingest must come before budget sync, cost report, and alerts
+  // Dependency order: Azure FOCUS ingest must come before budget sync and cost report
   const azureIds = defaultPlan.map((s) => s.id);
   assert.ok(azureIds.indexOf('azure-focus-ingest') < azureIds.indexOf('azure-budgets-sync'));
   assert.ok(azureIds.indexOf('azure-focus-ingest') < azureIds.indexOf('azure-cost-report'));
-  assert.ok(azureIds.indexOf('azure-focus-ingest') < azureIds.indexOf('azure-alerts-preview'));
 
   const azureOnlyCsvPdf = buildSeedPlan(
     parseCliArgs(['--azure-only', '--aws-csv', '--with-pdfs'])
@@ -261,7 +251,6 @@ export function runSelfCheck(): void {
       'azure-focus-ingest',
       'azure-budgets-sync',
       'azure-cost-report',
-      'azure-alerts-preview',
       'pdf-azure',
     ]
   );
