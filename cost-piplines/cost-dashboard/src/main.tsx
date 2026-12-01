@@ -101,7 +101,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/linked-accounts"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <LinkedAccountsPage />
               </ProtectedRoute>
             }
@@ -111,7 +111,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/linked-accounts/:linkedAccountId/*"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <LinkedAccountDetailPage />
               </ProtectedRoute>
             }
@@ -119,7 +119,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/linked-accounts/:linkedAccountId"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <LinkedAccountDetailPage />
               </ProtectedRoute>
             }
@@ -129,7 +129,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/subscriptions"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionsPage />
               </ProtectedRoute>
             }
@@ -137,7 +137,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/linked-accounts"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionsPage />
               </ProtectedRoute>
             }
@@ -165,7 +165,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/subscriptions/:subscriptionId/*"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionDetailPage />
               </ProtectedRoute>
             }
@@ -173,7 +173,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/subscriptions/:subscriptionId"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionDetailPage />
               </ProtectedRoute>
             }
@@ -181,7 +181,7 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/linked-accounts/:subscriptionId/*"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionDetailPage />
               </ProtectedRoute>
             }
@@ -189,17 +189,17 @@ createRoot(document.getElementById('root')!).render(
           <Route
             path="/azure/linked-accounts/:subscriptionId"
             element={
-              <ProtectedRoute allowedRoles={['admin']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner']}>
                 <AzureSubscriptionDetailPage />
               </ProtectedRoute>
             }
           />
 
-          {/* Account Request Portal (Available to both Admin & Basic users) */}
+          {/* Account Request Portal (Available to Admin, Owner & Basic users) */}
           <Route
             path="/newrequest"
             element={
-              <ProtectedRoute allowedRoles={['admin', 'basic']}>
+              <ProtectedRoute allowedRoles={['admin', 'owner', 'basic']}>
                 <NewRequestPage />
               </ProtectedRoute>
             }

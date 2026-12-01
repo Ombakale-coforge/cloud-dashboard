@@ -6,6 +6,7 @@ import { setSessionCookie, clearSessionCookie, requireAuth } from '../auth/middl
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { getUserAccountRedirect } from '../services/accountOwnershipService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -139,6 +140,7 @@ router.post('/login', async (req: Request, res: Response) => {
           department: dbUser?.department || 'Cloud Governance & FinOps',
           provider: 'credentials' as const,
           loginTime: new Date().toISOString(),
+          redirectUrl: '/',
         };
         setSessionCookie(
           res,
@@ -148,6 +150,7 @@ router.post('/login', async (req: Request, res: Response) => {
             name: adminUser.name,
             role: adminUser.role,
             department: adminUser.department,
+            redirectUrl: adminUser.redirectUrl,
           }),
           req
         );
@@ -225,7 +228,10 @@ router.post('/login', async (req: Request, res: Response) => {
       },
     }).catch(() => {});
 
-    const role: 'admin' | 'basic' = user.role === 'admin' ? 'admin' : 'basic';
+    const ownerInfo = user.role !== 'admin' ? await getUserAccountRedirect(normalizedEmail) : null;
+    const role: 'admin' | 'owner' | 'basic' = user.role === 'admin' ? 'admin' : (ownerInfo ? 'owner' : 'basic');
+    const redirectUrl = role === 'admin' ? '/' : (ownerInfo?.redirectUrl || '/newrequest');
+
     const loggedInUser = {
       id: user.id,
       name: user.name,
@@ -234,6 +240,8 @@ router.post('/login', async (req: Request, res: Response) => {
       department: user.department || 'Engineering',
       provider: user.provider || 'credentials',
       loginTime: new Date().toISOString(),
+      redirectUrl,
+      ownedAccounts: ownerInfo?.ownedAccounts,
     };
     setSessionCookie(
       res,
@@ -243,6 +251,8 @@ router.post('/login', async (req: Request, res: Response) => {
         name: loggedInUser.name,
         role: loggedInUser.role,
         department: loggedInUser.department,
+        redirectUrl: loggedInUser.redirectUrl,
+        ownedAccounts: loggedInUser.ownedAccounts,
       }),
       req
     );
@@ -292,6 +302,11 @@ router.post('/signup', async (req: Request, res: Response) => {
       });
     }
 
+    const isOwnerRedirect = !isAdminEmail(normalizedEmail) ? await getUserAccountRedirect(normalizedEmail) : null;
+    const initialRole: 'admin' | 'owner' | 'basic' = isAdminEmail(normalizedEmail)
+      ? 'admin'
+      : (isOwnerRedirect ? 'owner' : 'basic');
+
     const newUser = await prisma.user.create({
       data: {
         legacyId: `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -300,12 +315,13 @@ router.post('/signup', async (req: Request, res: Response) => {
         passwordHash: password,
         passwordAlgo: 'plain',
         department: department?.trim() || 'Digital Engineering',
-        role: isAdminEmail(normalizedEmail) ? 'admin' : 'basic',
+        role: initialRole,
         provider: 'credentials',
       },
     });
 
-    const signupRole: 'admin' | 'basic' = newUser.role === 'admin' ? 'admin' : 'basic';
+    const signupRole: 'admin' | 'owner' | 'basic' = newUser.role === 'admin' ? 'admin' : (isOwnerRedirect ? 'owner' : 'basic');
+    const redirectUrl = signupRole === 'admin' ? '/' : (isOwnerRedirect?.redirectUrl || '/newrequest');
     const signedUpUser = {
       id: newUser.id,
       name: newUser.name,
@@ -314,6 +330,8 @@ router.post('/signup', async (req: Request, res: Response) => {
       department: newUser.department,
       provider: 'credentials' as const,
       loginTime: new Date().toISOString(),
+      redirectUrl,
+      ownedAccounts: isOwnerRedirect?.ownedAccounts,
     };
     setSessionCookie(
       res,
@@ -323,6 +341,8 @@ router.post('/signup', async (req: Request, res: Response) => {
         name: signedUpUser.name,
         role: signedUpUser.role,
         department: signedUpUser.department,
+        redirectUrl: signedUpUser.redirectUrl,
+        ownedAccounts: signedUpUser.ownedAccounts,
       }),
       req
     );
@@ -475,6 +495,9 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
     const displayName = graphUser.displayName || normalizedEmail.split('@')[0].replace(/[._-]/g, ' ');
     const department = graphUser.department || graphUser.jobTitle || 'Digital Engineering';
     const isSystemAdmin = isAdminEmail(normalizedEmail);
+    const ownerInfo = !isSystemAdmin ? await getUserAccountRedirect(normalizedEmail) : null;
+    const authRole: 'admin' | 'owner' | 'basic' = isSystemAdmin ? 'admin' : (ownerInfo ? 'owner' : 'basic');
+    const redirectUrl = isSystemAdmin ? '/' : (ownerInfo?.redirectUrl || '/newrequest');
 
     // 3. Upsert user in SQL Server dbo.users (with resilient fallback if DB is unreachable)
     let userRecord: any = null;
@@ -490,7 +513,7 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
             data: {
               lastLoginAt: new Date(),
               provider: 'azure-ad',
-              role: isSystemAdmin ? 'admin' : 'basic',
+              role: authRole,
             },
           }).catch(() => userRecord);
         } else {
@@ -502,7 +525,7 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
               passwordHash: 'SSO_MANAGED_AZURE_AD',
               passwordAlgo: 'sso',
               department,
-              role: isSystemAdmin ? 'admin' : 'basic',
+              role: authRole,
               provider: 'azure-ad',
               lastLoginAt: new Date(),
             },
@@ -526,7 +549,6 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       }
     }
 
-    const authRole: 'admin' | 'basic' = isSystemAdmin ? 'admin' : 'basic';
     const authPayload = {
       id: userRecord?.id || `sso-${Date.now()}`,
       name: userRecord?.name || displayName,
@@ -535,6 +557,8 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       department: userRecord?.department || department,
       provider: 'azure-ad',
       loginTime: new Date().toISOString(),
+      redirectUrl,
+      ownedAccounts: ownerInfo?.ownedAccounts,
     };
 
     setSessionCookie(
@@ -545,6 +569,8 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
         name: authPayload.name,
         role: authPayload.role,
         department: authPayload.department,
+        redirectUrl: authPayload.redirectUrl,
+        ownedAccounts: authPayload.ownedAccounts,
       }),
       req
     );

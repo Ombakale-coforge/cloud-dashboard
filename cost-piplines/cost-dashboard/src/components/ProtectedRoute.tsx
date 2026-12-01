@@ -16,6 +16,10 @@ export function ProtectedRoute({ children, allowedRoles }: ProtectedRouteProps) 
   }
 
   if (allowedRoles && !allowedRoles.includes(user.role)) {
+    // If an account owner tries to access an unauthorized route, redirect to their account page
+    if (user.role === "owner" && user.redirectUrl) {
+      return <Navigate to={user.redirectUrl} replace />;
+    }
     // If a basic user tries to access admin dashboard, redirect to requester page
     if (user.role === "basic") {
       return <Navigate to="/newrequest" replace />;

@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { formatAzureUsd } from "@/lib/azureCurrency";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import {
@@ -81,6 +82,14 @@ export function AzureGovernanceSection({
   const [searchUnbudgeted, setSearchUnbudgeted] = useState("");
   const [pageUnbudgeted, setPageUnbudgeted] = useState(1);
   const ITEMS_PER_PAGE = 6;
+
+  const getSubscriptionHref = (subId?: string, name?: string) => {
+    if (!subId && !name) return "#";
+    const cleanId = (subId || name || "").replace(/^\/?subscriptions\//i, "").trim();
+    const monthParam = selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : "";
+    const nameParam = name ? `${monthParam ? "&" : "?"}name=${encodeURIComponent(name)}` : "";
+    return `/azure/subscriptions/${encodeURIComponent(cleanId)}${monthParam}${nameParam}`;
+  };
 
   const loadData = () => {
     setLoading(true);
@@ -311,8 +320,19 @@ export function AzureGovernanceSection({
                     return (
                       <TableRow key={idx} className="border-b border-slate-100/60 dark:border-slate-800/40 text-xs hover:bg-slate-50/50 dark:hover:bg-slate-900/30">
                         <TableCell className="font-medium">
-                          <div>{b["Linked Account"]}</div>
-                          <div className="text-[10px] text-muted-foreground font-mono">{b["Account ID"]}</div>
+                          <Link
+                            to={getSubscriptionHref(b["Account ID"], b["Linked Account"])}
+                            className="font-semibold text-xs hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors block"
+                            title={b["Linked Account"]}
+                          >
+                            {b["Linked Account"]}
+                          </Link>
+                          <Link
+                            to={getSubscriptionHref(b["Account ID"], b["Linked Account"])}
+                            className="text-[10px] text-muted-foreground font-mono hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors block"
+                          >
+                            {b["Account ID"]}
+                          </Link>
                         </TableCell>
                         <TableCell className="text-muted-foreground">{b["Budget Name"]}</TableCell>
                         <TableCell className="text-right font-semibold">
@@ -441,7 +461,23 @@ export function AzureGovernanceSection({
                 <TableBody>
                   {paginatedUnbudgeted.map((u, idx) => (
                     <TableRow key={idx} className="border-b border-slate-100/60 dark:border-slate-800/40 text-xs hover:bg-slate-50/50 dark:hover:bg-slate-900/30">
-                      <TableCell className="font-medium">{u["Linked Account"]}</TableCell>
+                      <TableCell className="font-medium">
+                        <Link
+                          to={getSubscriptionHref(u["Account ID"], u["Linked Account"])}
+                          className="font-semibold text-xs hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors block"
+                          title={u["Linked Account"]}
+                        >
+                          {u["Linked Account"]}
+                        </Link>
+                        {u["Account ID"] && (
+                          <Link
+                            to={getSubscriptionHref(u["Account ID"], u["Linked Account"])}
+                            className="text-[10px] text-muted-foreground font-mono hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors block"
+                          >
+                            {u["Account ID"]}
+                          </Link>
+                        )}
+                      </TableCell>
                       <TableCell className="text-right font-semibold">{formatAzureUsd(u.Cost || 0, "INR", { maximumFractionDigits: 0 })}</TableCell>
                       <TableCell>
                         {u.Status === "Permission Denied" ? (

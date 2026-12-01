@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import { AdminRequestsModal } from "@/components/AdminRequestsModal";
@@ -19,6 +19,7 @@ import type {
 import {
   Cloud,
   ArrowRight,
+  ArrowUpRight,
   Layers,
   LogOut,
   Plus,
@@ -167,6 +168,7 @@ interface SpendItem {
   budgetName?: string;
   spend: number;
   budgetLimit?: number | null;
+  href?: string;
 }
 
 interface ExceededItem {
@@ -175,6 +177,7 @@ interface ExceededItem {
   spend: number;
   budgetLimit?: number | null;
   utilizationPct: number;
+  href?: string;
 }
 
 function TopSpendTable({
@@ -215,15 +218,42 @@ function TopSpendTable({
           paginated.map((acc, i) => (
             <div key={i} className="py-1.5 flex items-center justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <div
-                  className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate leading-tight"
-                  title={acc.name}
-                >
-                  {acc.name}
-                </div>
-                <div className="text-[10px] text-slate-400 font-mono leading-tight mt-0.5 truncate">
-                  {acc.id || acc.budgetName || "—"}
-                </div>
+                {acc.href ? (
+                  <Link
+                    to={acc.href}
+                    className="text-xs font-semibold text-slate-800 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors truncate leading-tight inline-flex items-center gap-1 group/link cursor-pointer max-w-full"
+                    title={`View ${acc.name} details`}
+                  >
+                    <span className="truncate">{acc.name}</span>
+                    <ArrowUpRight className="w-3 h-3 opacity-0 group-hover/link:opacity-100 transition-opacity shrink-0 text-indigo-500" />
+                  </Link>
+                ) : (
+                  <div
+                    className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate leading-tight"
+                    title={acc.name}
+                  >
+                    {acc.name}
+                  </div>
+                )}
+                {acc.id ? (
+                  acc.href ? (
+                    <Link
+                      to={acc.href}
+                      className="text-[10px] text-slate-400 hover:text-indigo-500 font-mono leading-tight mt-0.5 truncate block transition-colors"
+                      title={`Account ID: ${acc.id}`}
+                    >
+                      {acc.id}
+                    </Link>
+                  ) : (
+                    <div className="text-[10px] text-slate-400 font-mono leading-tight mt-0.5 truncate">
+                      {acc.id}
+                    </div>
+                  )
+                ) : (
+                  <div className="text-[10px] text-slate-400 font-mono leading-tight mt-0.5 truncate">
+                    {acc.budgetName || "—"}
+                  </div>
+                )}
               </div>
               <div className="text-right shrink-0">
                 <div className="text-xs font-bold text-slate-900 dark:text-white leading-tight">
@@ -320,12 +350,23 @@ function TopExceededTable({
             return (
               <div key={i} className="py-1.5 flex flex-col justify-center space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span
-                    className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate leading-tight"
-                    title={b.name}
-                  >
-                    {b.name}
-                  </span>
+                  {b.href ? (
+                    <Link
+                      to={b.href}
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-100 hover:text-rose-600 dark:hover:text-rose-400 hover:underline transition-colors truncate leading-tight inline-flex items-center gap-1 group/link cursor-pointer max-w-[65%]"
+                      title={`View ${b.name} details`}
+                    >
+                      <span className="truncate">{b.name}</span>
+                      <ArrowUpRight className="w-3 h-3 opacity-0 group-hover/link:opacity-100 transition-opacity shrink-0 text-rose-500" />
+                    </Link>
+                  ) : (
+                    <span
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate leading-tight"
+                      title={b.name}
+                    >
+                      {b.name}
+                    </span>
+                  )}
                   <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 leading-tight">
                     {currency}{used.toLocaleString(undefined, { maximumFractionDigits: 0 })} / {currency}{limit.toLocaleString(undefined, { maximumFractionDigits: 0 })}
                   </span>
@@ -518,20 +559,89 @@ export function MultiCloudOverviewPage() {
   const [pageGcpSpend, setPageGcpSpend] = useState(1);
   const [pageGcpExceeded, setPageGcpExceeded] = useState(1);
 
+  const [awsAccountMap, setAwsAccountMap] = useState<Map<string, { id: string; rootAccount: string }>>(new Map());
+
+  useEffect(() => {
+    const accIds = awsAccounts.length > 0 ? awsAccounts.map((a) => a.id) : ["account-1", "account-2"];
+    Promise.all(
+      accIds.map((accId) =>
+        fetch(`/api/aws/linked-accounts?account=${encodeURIComponent(accId)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      )
+    ).then((results) => {
+      const m = new Map<string, { id: string; rootAccount: string }>();
+      const normalize = (s: string) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const metaTokens = new Set([
+        "csa", "dap", "gbl", "ind", "us", "uk", "eu", "apac", "bfs", "ins", "tvl", "oth",
+        "prod", "prd", "dev", "uat", "poc", "np", "nonprod", "test", "qa", "stg", "dr", "aws",
+        "cof", "practice",
+      ]);
+      const getCore = (s: string) => {
+        const tokens = String(s || "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 0);
+        const core = tokens.filter((t) => !metaTokens.has(t));
+        return (core.length > 0 ? core : tokens).join("");
+      };
+
+      results.forEach((data) => {
+        if (!data || !Array.isArray(data.accounts)) return;
+        const rootAcc = data.rootAccount?.id || "account-1";
+        data.accounts.forEach((acc: any) => {
+          if (!acc.linkedAccountId) return;
+          const val = { id: String(acc.linkedAccountId).trim(), rootAccount: rootAcc };
+          const id = String(acc.linkedAccountId).trim();
+          m.set(id, val);
+          if (acc.accountName) {
+            const name = String(acc.accountName).trim();
+            m.set(name.toLowerCase(), val);
+            const norm = normalize(name);
+            if (norm) m.set(norm, val);
+            const core = getCore(name);
+            if (core) m.set(core, val);
+          }
+        });
+      });
+      setAwsAccountMap(m);
+    });
+  }, [awsAccounts]);
+
   useEffect(() => {
     setPageAwsSpend(1);
     setPageAwsExceeded(1);
   }, [selectedAwsAccount]);
+
+  const resolveAwsTarget = (id?: string, name?: string) => {
+    let resolved = id ? awsAccountMap.get(id.trim()) : undefined;
+    if (!resolved && name) {
+      const metaTokens = ["csa", "dap", "gbl", "ind", "us", "uk", "eu", "apac", "bfs", "ins", "tvl", "oth", "prod", "prd", "dev", "uat", "poc", "np", "nonprod", "test", "qa", "stg", "dr", "aws", "cof", "practice"];
+      const core = name.toLowerCase().split(/[^a-z0-9]+/).filter((t) => !metaTokens.includes(t)).join("");
+      resolved =
+        awsAccountMap.get(name.toLowerCase().trim()) ||
+        awsAccountMap.get(name.toLowerCase().replace(/[^a-z0-9]/g, "")) ||
+        awsAccountMap.get(core);
+    }
+    const targetId = resolved?.id || id || name || "";
+    const rootAcc = resolved?.rootAccount || selectedAwsAccount || "account-1";
+    return { targetId, rootAcc };
+  };
 
   // Top 10 Accounts for AWS
   const top10AwsSpend: SpendItem[] = useMemo(() => {
     const list: SpendItem[] = [];
     const seen = new Set<string>();
 
+    const buildAwsHref = (id?: string, name?: string) => {
+      const { targetId, rootAcc } = resolveAwsTarget(id, name);
+      if (!targetId) return undefined;
+      const monthParam = awsLatestMonth ? `&month=${encodeURIComponent(awsLatestMonth)}` : "";
+      return `/linked-accounts/${encodeURIComponent(targetId)}?account=${encodeURIComponent(rootAcc)}${monthParam}`;
+    };
+
     (awsBudgets || []).forEach((b) => {
       if (!b || !b["Budget Name"]) return;
       const name = b["Budget Name"];
-      const id = b["Account ID"] || "";
+      const { targetId } = resolveAwsTarget(b["Account ID"], name);
+      const id = targetId || b["Account ID"] || "";
       const spend = Number(b["Current Used"] ?? b["Current Spend"] ?? 0);
       const limit = Number(b.Limit ?? b["Budget Limit"] ?? 0);
       seen.add(id || name);
@@ -540,13 +650,15 @@ export function MultiCloudOverviewPage() {
         id,
         spend,
         budgetLimit: limit > 0 ? limit : null,
+        href: buildAwsHref(id, name),
       });
     });
 
     (awsUnbudgeted || []).forEach((u) => {
       if (!u || !u["Account Name"]) return;
       const name = u["Account Name"];
-      const id = u["Account ID"] || "";
+      const { targetId } = resolveAwsTarget(u["Account ID"], name);
+      const id = targetId || u["Account ID"] || "";
       if (seen.has(id || name)) return;
       const spend = Number(u["Current Month Spend"] || 0);
       list.push({
@@ -554,18 +666,28 @@ export function MultiCloudOverviewPage() {
         id,
         spend,
         budgetLimit: null,
+        href: buildAwsHref(id, name),
       });
     });
 
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
-  }, [awsBudgets, awsUnbudgeted]);
+  }, [awsBudgets, awsUnbudgeted, awsAccountMap, selectedAwsAccount, awsLatestMonth]);
 
   const top10AwsExceeded: ExceededItem[] = useMemo(() => {
     const list: ExceededItem[] = [];
+
+    const buildAwsHref = (id?: string, name?: string) => {
+      const { targetId, rootAcc } = resolveAwsTarget(id, name);
+      if (!targetId) return undefined;
+      const monthParam = awsLatestMonth ? `&month=${encodeURIComponent(awsLatestMonth)}` : "";
+      return `/linked-accounts/${encodeURIComponent(targetId)}?account=${encodeURIComponent(rootAcc)}${monthParam}`;
+    };
+
     (awsBudgets || []).forEach((b) => {
       if (!b || !b["Budget Name"]) return;
       const name = b["Budget Name"];
-      const id = b["Account ID"] || "";
+      const { targetId } = resolveAwsTarget(b["Account ID"], name);
+      const id = targetId || b["Account ID"] || "";
       const limit = Number(b.Limit ?? b["Budget Limit"] ?? 0);
       const spend = Number(b["Current Used"] ?? b["Current Spend"] ?? 0);
       const pct = limit > 0 ? Math.round((spend / limit) * 100) : 0;
@@ -577,11 +699,12 @@ export function MultiCloudOverviewPage() {
           spend,
           budgetLimit: limit,
           utilizationPct: pct,
+          href: buildAwsHref(id, name),
         });
       }
     });
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
-  }, [awsBudgets]);
+  }, [awsBudgets, awsAccountMap, selectedAwsAccount, awsLatestMonth]);
 
   // =========================================================================
   // Azure Governance Data
@@ -621,6 +744,14 @@ export function MultiCloudOverviewPage() {
     const list: SpendItem[] = [];
     const seen = new Set<string>();
 
+    const buildAzureHref = (id?: string, name?: string) => {
+      const cleanSubId = (id || name || "").replace(/^\/?subscriptions\//i, "");
+      if (!cleanSubId) return undefined;
+      const monthQuery = azureLatestMonth ? `?month=${encodeURIComponent(azureLatestMonth)}` : "";
+      const nameQuery = name ? `${monthQuery ? "&" : "?"}name=${encodeURIComponent(name)}` : "";
+      return `/azure/subscriptions/${encodeURIComponent(cleanSubId)}${monthQuery}${nameQuery}`;
+    };
+
     (azureBudgets || []).forEach((b) => {
       if (!b) return;
       const name = b["Linked Account"] || b["Account ID"] || "Subscription";
@@ -634,6 +765,7 @@ export function MultiCloudOverviewPage() {
         budgetName: b["Budget Name"] || "",
         spend,
         budgetLimit: limit > 0 ? limit : null,
+        href: buildAzureHref(id, name),
       });
     });
 
@@ -648,14 +780,24 @@ export function MultiCloudOverviewPage() {
         id,
         spend,
         budgetLimit: null,
+        href: buildAzureHref(id, name),
       });
     });
 
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
-  }, [azureBudgets, azureUnbudgeted]);
+  }, [azureBudgets, azureUnbudgeted, azureLatestMonth]);
 
   const top10AzureExceeded: ExceededItem[] = useMemo(() => {
     const list: ExceededItem[] = [];
+
+    const buildAzureHref = (id?: string, name?: string) => {
+      const cleanSubId = (id || name || "").replace(/^\/?subscriptions\//i, "");
+      if (!cleanSubId) return undefined;
+      const monthQuery = azureLatestMonth ? `?month=${encodeURIComponent(azureLatestMonth)}` : "";
+      const nameQuery = name ? `${monthQuery ? "&" : "?"}name=${encodeURIComponent(name)}` : "";
+      return `/azure/subscriptions/${encodeURIComponent(cleanSubId)}${monthQuery}${nameQuery}`;
+    };
+
     (azureBudgets || []).forEach((b) => {
       if (!b) return;
       const name = b["Linked Account"] || b["Account ID"] || "Subscription";
@@ -673,11 +815,12 @@ export function MultiCloudOverviewPage() {
           spend,
           budgetLimit: limit,
           utilizationPct: pct,
+          href: buildAzureHref(id, name),
         });
       }
     });
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
-  }, [azureBudgets]);
+  }, [azureBudgets, azureLatestMonth]);
 
   // =========================================================================
   // GCP Governance Data
@@ -718,6 +861,7 @@ export function MultiCloudOverviewPage() {
         id,
         spend,
         budgetLimit: limit > 0 ? limit : null,
+        href: "/gcp/projects",
       });
     });
 
@@ -732,6 +876,7 @@ export function MultiCloudOverviewPage() {
         id,
         spend,
         budgetLimit: limit > 0 ? limit : null,
+        href: "/gcp/projects",
       });
     });
 
@@ -757,6 +902,7 @@ export function MultiCloudOverviewPage() {
           spend,
           budgetLimit: limit,
           utilizationPct: pct,
+          href: "/gcp/projects",
         });
       }
     });
@@ -776,6 +922,7 @@ export function MultiCloudOverviewPage() {
           spend,
           budgetLimit: limit,
           utilizationPct: pct,
+          href: "/gcp/projects",
         });
       }
     });

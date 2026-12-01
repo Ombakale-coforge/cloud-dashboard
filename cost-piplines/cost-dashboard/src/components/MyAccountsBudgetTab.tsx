@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -576,6 +576,10 @@ export function MyAccountsBudgetTab() {
             const b = acc.manualBudget;
             const statusMeta = b ? getStatusBadge(b.status) : null;
             const progressPct = b ? Math.min(100, Math.max(0, b.percentUsed)) : 0;
+            const detailHref =
+              acc.cloudProvider === "azure"
+                ? `/azure/subscriptions/${encodeURIComponent(acc.accountId.replace(/^\/?subscriptions\//i, ""))}${acc.evaluationMonth ? `?month=${encodeURIComponent(acc.evaluationMonth)}` : ""}${acc.accountName ? `&name=${encodeURIComponent(acc.accountName)}` : ""}`
+                : `/linked-accounts/${encodeURIComponent(acc.accountId)}?account=${encodeURIComponent(acc.parentAccountId || "account-1")}${acc.evaluationMonth ? `&month=${encodeURIComponent(acc.evaluationMonth)}` : ""}`;
 
             return (
               <Card key={`${acc.cloudProvider}:${acc.accountId}`} className="justify-between">
@@ -594,9 +598,20 @@ export function MyAccountsBudgetTab() {
                         >
                           {acc.cloudProvider}
                         </Badge>
-                        <h3 className="font-bold text-sm text-foreground truncate">{acc.accountName}</h3>
+                        <Link
+                          to={detailHref}
+                          className="font-bold text-sm text-foreground hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors truncate block"
+                          title={acc.accountName}
+                        >
+                          {acc.accountName}
+                        </Link>
                       </div>
-                      <p className="text-[11px] font-mono text-muted-foreground mt-1 truncate">{acc.accountId}</p>
+                      <Link
+                        to={detailHref}
+                        className="text-[11px] font-mono text-muted-foreground hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors mt-1 truncate block"
+                      >
+                        {acc.accountId}
+                      </Link>
                     </div>
 
                     {statusMeta ? (
@@ -716,6 +731,12 @@ export function MyAccountsBudgetTab() {
 
                 {/* Actions */}
                 <div className="flex items-center justify-end gap-2 pt-3 border-t border-border/60">
+                  <Link
+                    to={detailHref}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-input bg-background hover:bg-muted text-foreground transition-colors cursor-pointer"
+                  >
+                    <span>View Details</span>
+                  </Link>
                   {b && (
                     <Button
                       variant="ghost"

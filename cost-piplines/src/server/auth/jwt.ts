@@ -9,8 +9,10 @@ export interface TokenPayload {
   sub: string;          // user id
   email: string;
   name: string;
-  role: 'admin' | 'basic';
+  role: 'admin' | 'owner' | 'basic';
   department?: string | null;
+  redirectUrl?: string | null;
+  ownedAccounts?: any[];
   iat: number;
   exp: number;
 }

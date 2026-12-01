@@ -507,13 +507,15 @@ function LinkedAccountDetailContent() {
     );
   }
 
+  const effectiveRootAccount = data?.account?.rootAccount?.id || rootAccount;
+
   return (
     <div className="min-h-screen bg-[#f4f7fa] dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans antialiased pb-12">
       {/* Top Global Navbar */}
       <Navbar
         activeProvider="aws"
         awsAccounts={awsAccounts}
-        selectedAwsAccount={rootAccount}
+        selectedAwsAccount={effectiveRootAccount}
         onAwsAccountChange={(acc) => navigate(`/linked-accounts?account=${acc}`)}
       />
 
@@ -521,7 +523,7 @@ function LinkedAccountDetailContent() {
         {/* Navigation Breadcrumb / Back Link */}
         <div className="flex items-center justify-between">
           <Link
-            to={`/linked-accounts?account=${rootAccount}`}
+            to={`/linked-accounts?account=${effectiveRootAccount}`}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors group cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5 transition-transform group-hover:-translate-x-0.5" />

@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo } from "react";
+import { Link } from "react-router-dom";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { useCsv } from "@/lib/useCsv";
@@ -198,24 +199,30 @@ export function AzureKpiCards({ selectedMonth, basePath = "/data/azure" }: Azure
                 </Card>
 
                 {/* 3. Budget Coverage */}
-                <Card className="border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 rounded-xl shadow-xs transition-all hover:border-slate-300 flex flex-col justify-between">
-                    <div>
-                        <div className="flex items-center justify-between">
-                            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                                Budget Coverage
-                            </p>
-                            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/50 dark:text-blue-400">
-                                <PieChart className="h-4 w-4" />
+                <Link
+                    to={`/azure/subscriptions${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}`}
+                    className="block group"
+                    title="View Azure Subscriptions Inventory"
+                >
+                    <Card className="border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 rounded-xl shadow-xs transition-all group-hover:border-blue-400 dark:group-hover:border-blue-500 group-hover:shadow-sm flex flex-col justify-between h-full cursor-pointer">
+                        <div>
+                            <div className="flex items-center justify-between">
+                                <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                                    Budget Coverage
+                                </p>
+                                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/50 dark:text-blue-400 group-hover:bg-blue-100 dark:group-hover:bg-blue-900/60 transition-colors">
+                                    <PieChart className="h-4 w-4" />
+                                </div>
                             </div>
+                            <h3 className="mt-2 text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                                {coveragePct}%
+                            </h3>
                         </div>
-                        <h3 className="mt-2 text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                            {coveragePct}%
-                        </h3>
-                    </div>
-                    <div className="mt-2.5 flex items-center justify-between text-[11px] border-t border-slate-100 dark:border-slate-800 pt-2 text-slate-500 dark:text-slate-400">
-                        <span>{budgetedAccounts} of {totalAccounts} subs</span>
-                    </div>
-                </Card>
+                        <div className="mt-2.5 flex items-center justify-between text-[11px] border-t border-slate-100 dark:border-slate-800 pt-2 text-slate-500 dark:text-slate-400">
+                            <span>{budgetedAccounts} of {totalAccounts} subs</span>
+                        </div>
+                    </Card>
+                </Link>
 
                 {/* 4. Previous Period Spend */}
                 <Card className="border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 rounded-xl shadow-xs transition-all hover:border-slate-300 flex flex-col justify-between">

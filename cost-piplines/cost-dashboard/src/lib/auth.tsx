@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState } from "react";
 
-export type UserRole = "admin" | "basic";
+export type UserRole = "admin" | "owner" | "basic";
 
 export interface User {
   id: string | number;
@@ -11,6 +11,8 @@ export interface User {
   avatar?: string;
   provider: "credentials" | "azure-ad";
   loginTime: string;
+  redirectUrl?: string;
+  ownedAccounts?: any[];
 }
 
 export interface AuthResult {
@@ -24,6 +26,7 @@ interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
   isAdmin: boolean;
+  isOwner: boolean;
   isBasic: boolean;
   loginAdmin: (password: string, email?: string) => Promise<AuthResult>;
   loginBasic: (email: string, password: string) => Promise<AuthResult>;
@@ -192,6 +195,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         isAuthenticated: !!user,
         isAdmin: user?.role === "admin",
+        isOwner: user?.role === "owner",
         isBasic: user?.role === "basic",
         loginAdmin,
         loginBasic,

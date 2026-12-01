@@ -605,11 +605,19 @@ export function AzureSubscriptionsPage() {
                         {/* Name and ID */}
                         <TableCell className="py-3 px-4">
                           <div className="flex flex-col">
-                            <span className="font-semibold text-xs text-foreground">
+                            <Link
+                              to={`/azure/subscriptions/${encodeURIComponent((acc.linkedAccountId || "").replace(/^\/?subscriptions\//i, ""))}${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}${acc.accountName ? `${selectedMonth ? "&" : "?"}name=${encodeURIComponent(acc.accountName)}` : ""}`}
+                              className="font-semibold text-xs text-foreground hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors"
+                            >
                               {acc.accountName}
-                            </span>
+                            </Link>
                             <div className="flex items-center gap-1.5 mt-0.5 text-muted-foreground text-[11px] font-mono">
-                              <span>{acc.linkedAccountId}</span>
+                              <Link
+                                to={`/azure/subscriptions/${encodeURIComponent((acc.linkedAccountId || "").replace(/^\/?subscriptions\//i, ""))}${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}${acc.accountName ? `${selectedMonth ? "&" : "?"}name=${encodeURIComponent(acc.accountName)}` : ""}`}
+                                className="hover:text-sky-600 dark:hover:text-sky-400 hover:underline transition-colors"
+                              >
+                                {acc.linkedAccountId}
+                              </Link>
                               <button
                                 onClick={() => copyToClipboard(acc.linkedAccountId)}
                                 title="Copy Subscription ID"

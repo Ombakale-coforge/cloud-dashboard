@@ -787,8 +787,22 @@ export function GcpDashboardPage() {
                       return (
                         <tr key={p.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors">
                           <td className="py-3.5 px-4">
-                            <div className="font-bold text-slate-900 dark:text-white">{p.name}</div>
-                            <div className="font-mono text-[11px] text-slate-400">{p.projectId}</div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSkuProjectFilter(p.name);
+                                setActiveTab('skus');
+                              }}
+                              className="text-left group cursor-pointer block"
+                              title={`View SKU details for ${p.name}`}
+                            >
+                              <div className="font-bold text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 group-hover:underline transition-colors">
+                                {p.name}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400 group-hover:text-blue-500 transition-colors">
+                                {p.projectId}
+                              </div>
+                            </button>
                           </td>
                           <td className="py-3.5 px-4">
                             <span className="inline-flex items-center gap-1 font-medium text-slate-600 dark:text-slate-300">
