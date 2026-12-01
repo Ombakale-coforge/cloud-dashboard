@@ -3,6 +3,7 @@ import {
   buildDailyBurstEmailContent,
   detectDailyBursts,
   getPreviousMonthInfo,
+  parseNonNegativeNumber,
   resolveBurstRecipients,
   type ServiceUsageRow,
 } from './azureDailyBurstService.ts';
@@ -131,6 +132,29 @@ const PREV_MONTH = '2026-10'; // 31 days
   assert.ok(html.includes('$') && !html.includes('₹'), 'Burst email HTML must render USD without ₹');
   assert.ok(text.includes('OpenAI') && text.includes('25.0% of 2026-10'));
   assert.ok(text.includes('$') && !text.includes('₹'), 'Burst email text must render USD without ₹');
+}
+
+// 4. Non-negative env parsing & USD-normalized multi-currency sorting
+{
+  assert.equal(parseNonNegativeNumber('10%', 10), 10);
+  assert.equal(parseNonNegativeNumber('', 10), 10);
+  assert.equal(parseNonNegativeNumber('-5', 10), 10);
+  assert.equal(parseNonNegativeNumber('0', 10), 0);
+
+  const { bursts } = detectDailyBursts(
+    [
+      { subscriptionId: 'sub-inr', subscriptionName: 'India Sub', service: 'VM', cost: 20000, billingCurrency: 'INR' },
+      { subscriptionId: 'sub-usd', subscriptionName: 'US Sub', service: 'VM', cost: 500, billingCurrency: 'USD' },
+    ],
+    [
+      { subscriptionId: 'sub-inr', subscriptionName: 'India Sub', service: 'VM', cost: 100000, billingCurrency: 'INR' },
+      { subscriptionId: 'sub-usd', subscriptionName: 'US Sub', service: 'VM', cost: 1000, billingCurrency: 'USD' },
+    ],
+    { evaluationDate: EVAL_DATE, previousMonth: PREV_MONTH, daysInPreviousMonth: 31 }
+  );
+  assert.equal(bursts.length, 2);
+  assert.equal(bursts[0].subscriptionId, 'sub-usd', '$500 USD must sort above ₹20,000 INR');
+  assert.equal(bursts[1].subscriptionId, 'sub-inr');
 }
 
 console.log('✅ azureDailyBurstService self-check passed all assertions.');
