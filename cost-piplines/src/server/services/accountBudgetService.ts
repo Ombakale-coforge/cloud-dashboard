@@ -2008,6 +2008,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
   evaluatedCount: number;
   breachedCount: number;
   triggeredCount: number;
+  sentCount: number;
+  failedCount: number;
   results: Array<{
     budgetId: number;
     cloudProvider: CloudProvider;
@@ -2023,6 +2025,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
 
   let breachedCount = 0;
   let triggeredCount = 0;
+  let sentCount = 0;
+  let failedCount = 0;
   const results: Array<{
     budgetId: number;
     cloudProvider: CloudProvider;
@@ -2046,8 +2050,13 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
     ) {
       try {
         const emailResult = await sendAccountUsageEmail(item, 'threshold');
-        if (emailResult.sent && item.thresholdCrossed) {
-          await markThresholdNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
+        if (emailResult.sent) {
+          sentCount++;
+          if (item.thresholdCrossed) {
+            await markThresholdNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
+          }
+        } else {
+          failedCount++;
         }
         triggeredCount++;
         results.push({
@@ -2060,10 +2069,30 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
           emailResult,
         });
       } catch (err: any) {
+        const errMsg = err?.message || String(err);
         console.error(
           `[AccountBudgetService] Failed sending threshold email for ${item.cloudProvider}:${item.accountId}:`,
-          err.message
+          errMsg
         );
+        triggeredCount++;
+        failedCount++;
+        results.push({
+          budgetId: item.id,
+          cloudProvider: item.cloudProvider,
+          accountId: item.accountId,
+          accountName: item.accountName,
+          percentUsed: item.percentUsed,
+          thresholdCrossed: item.thresholdCrossed,
+          emailResult: {
+            sent: false,
+            previewed: false,
+            transport: 'preview',
+            recipients: normalizeEmailList(item.alertEmails?.length ? item.alertEmails : item.alertEmail),
+            subject: '',
+            previewPath: '',
+            error: errMsg,
+          },
+        });
       }
     }
   }
@@ -2072,6 +2101,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
     evaluatedCount: active.length,
     breachedCount,
     triggeredCount,
+    sentCount,
+    failedCount,
     results,
   };
 }

@@ -236,11 +236,10 @@ async function sendViaGraph(
   html: string,
   attachments: AttachmentOption[]
 ): Promise<void> {
-  const credential = new ClientSecretCredential(
-    process.env.AZURE_TENANT_ID as string,
-    process.env.AZURE_CLIENT_ID as string,
-    process.env.AZURE_CLIENT_SECRET as string
-  );
+  const tenantId = (process.env.AZURE_TENANT_ID || process.env.AZURE_AD_TENANT_ID) as string;
+  const clientId = (process.env.AZURE_CLIENT_ID || process.env.AZURE_AD_CLIENT_ID) as string;
+  const clientSecret = (process.env.AZURE_CLIENT_SECRET || process.env.AZURE_AD_CLIENT_SECRET) as string;
+  const credential = new ClientSecretCredential(tenantId, clientId, clientSecret);
   const { token } = await credential.getToken('https://graph.microsoft.com/.default');
 
   const res = await fetch(
@@ -367,12 +366,10 @@ async function main() {
     .filter(Boolean);
 
   const senderEmail = process.env.SENDER_EMAIL?.trim();
-  const useGraph =
-    !flags.smtp &&
-    !!senderEmail &&
-    !!process.env.AZURE_TENANT_ID &&
-    !!process.env.AZURE_CLIENT_ID &&
-    !!process.env.AZURE_CLIENT_SECRET;
+  const tenantId = process.env.AZURE_TENANT_ID || process.env.AZURE_AD_TENANT_ID;
+  const clientId = process.env.AZURE_CLIENT_ID || process.env.AZURE_AD_CLIENT_ID;
+  const clientSecret = process.env.AZURE_CLIENT_SECRET || process.env.AZURE_AD_CLIENT_SECRET;
+  const useGraph = !flags.smtp && !!senderEmail && !!tenantId && !!clientId && !!clientSecret;
 
   const smtpHost = process.env.SMTP_HOST;
   const smtpPort = Number(process.env.SMTP_PORT || '587');
@@ -381,7 +378,7 @@ async function main() {
   const rawPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS || '';
   const smtpPass = rawPass.trim().replace(/\s+/g, '');
   const smtpFrom = process.env.ALERT_EMAIL_FROM || process.env.EMAIL_FROM || smtpUser || 'finops@coforge.com';
-  const smtpReady = !!smtpHost && !!smtpUser;
+  const smtpReady = !!smtpHost && !!smtpUser && !!smtpPass;
 
   if (recipients.length === 0) {
     console.error('❌ Recipient email not specified. Set ALERT_EMAIL_TO in .env or pass --to="email@domain.com"');
@@ -440,11 +437,11 @@ Generated: ${new Date().toLocaleString('en-US', { dateStyle: 'long', timeStyle: 
       from: useGraph ? senderEmail : smtpFrom,
       subject,
       transport: 'preview',
-      status: flags.dryRun ? 'dry-run' : 'skipped',
+      status: flags.dryRun ? 'dry-run' : 'failed',
       attachments: attachmentNames,
       ...(!flags.dryRun ? { error: 'No email transport configured' } : {}),
     });
-    process.exit(0);
+    process.exit(flags.dryRun ? 0 : 1);
   }
 
   if (useGraph) {
@@ -475,7 +472,10 @@ Generated: ${new Date().toLocaleString('en-US', { dateStyle: 'long', timeStyle: 
         attachments: attachmentNames,
         error: err?.message || String(err),
       });
-      throw err;
+      if (!smtpReady) {
+        throw err;
+      }
+      console.warn(`⚠️ Graph failed (${err?.message || err}); attempting SMTP fallback...`);
     }
   }
 

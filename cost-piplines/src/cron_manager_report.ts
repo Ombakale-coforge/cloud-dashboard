@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prisma } from './server/db.ts';
 import { evaluateAndNotifyAllAccountBudgets } from './server/services/accountBudgetService.ts';
 import {
   runChildWithCapture,
@@ -92,8 +93,13 @@ async function main() {
     console.log('\n[5/5] Evaluating multi-cloud manual account budgets across AWS, Azure, and GCP...');
     await execStep('evaluate-account-budgets', 'Evaluate Multi-Cloud Account Budgets', async () => {
       const budgetEval = await evaluateAndNotifyAllAccountBudgets();
-      const summary = `Evaluated ${budgetEval.evaluatedCount} account budget(s) — ${budgetEval.breachedCount} at/over threshold, ${budgetEval.triggeredCount} threshold alert(s) triggered.`;
+      const summary =
+        `Evaluated ${budgetEval.evaluatedCount} account budget(s) — ${budgetEval.breachedCount} at/over threshold, ` +
+        `${budgetEval.triggeredCount} triggered (${budgetEval.sentCount} sent, ${budgetEval.failedCount} failed).`;
       console.log(`✅ ${summary}`);
+      if (budgetEval.failedCount > 0) {
+        throw new Error(`${budgetEval.failedCount} budget threshold email(s) failed to deliver.`);
+      }
       return summary;
     });
 
@@ -105,6 +111,9 @@ async function main() {
     console.error('\n❌ Error during scheduled report execution:', err?.message || err);
   } finally {
     runCapture.finish({ exitCode, steps });
+    if (typeof prisma?.$disconnect === 'function') {
+      await prisma.$disconnect().catch(() => {});
+    }
     process.exit(exitCode);
   }
 }

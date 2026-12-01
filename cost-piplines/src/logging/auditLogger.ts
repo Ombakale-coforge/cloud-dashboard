@@ -77,7 +77,7 @@ export interface PipelineRunCapture {
 
 const MAX_HIGHLIGHTS = 15;
 const MAX_HIGHLIGHT_LEN = 300;
-const ERROR_LINE_RE = /❌|\bERROR\b|\bFatal\b|Failed:/i;
+const ERROR_LINE_RE = /❌|(?<![-\w])ERROR(?![-\w])|\bFatal\b|Failed:/i;
 const WARN_LINE_RE = /⚠️|\bWARN\b|\bWARNING\b/i;
 
 export function getAuditDir(): string {
@@ -195,8 +195,9 @@ export function startPipelineRunCapture(
     if (!trimmed) return;
     lineCount++;
 
-    const isErr = isStderr || ERROR_LINE_RE.test(trimmed);
-    const isWarn = !isErr && WARN_LINE_RE.test(trimmed);
+    const explicitErr = ERROR_LINE_RE.test(trimmed);
+    const isWarn = !explicitErr && WARN_LINE_RE.test(trimmed);
+    const isErr = explicitErr || (isStderr && !isWarn);
 
     if (isErr) {
       errorCount++;

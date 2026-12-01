@@ -170,7 +170,9 @@ export function buildDailyLogDigest(params: {
 
   const totalWarnings = liveRuns.reduce((sum, r) => sum + (r.warnCount || 0), 0);
   const appEmailsSent = appEmails.filter((e) => e.status === 'sent').length;
-  const appEmailsFailed = appEmails.filter((e) => e.status === 'failed').length;
+  const appEmailsFailed = appEmails.filter(
+    (e) => e.status === 'failed' || (e.status === 'skipped' && Boolean(e.error))
+  ).length;
 
   let healthStatus: DigestHealthStatus = 'ALL HEALTHY';
   if (failedRuns.length > 0 || missingJobs.length > 0 || appEmailsFailed > 0) {

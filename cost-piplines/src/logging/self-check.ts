@@ -29,6 +29,7 @@ async function main() {
     });
 
     console.log('\x1b[32m[Parent] Starting pipeline capture test\x1b[0m');
+    console.log('[Parent] Running child with --continue-on-error flag');
     console.warn('⚠️ [Parent] Sample warning message');
 
     await runChildWithCapture(process.execPath, [
@@ -48,9 +49,9 @@ async function main() {
 
     assert.ok(finishedRun, 'finish() should return PipelineRunRecord');
     assert.strictEqual(finishedRun.status, 'PASS');
-    assert.ok(finishedRun.warnCount >= 1, `Expected warnCount >= 1, got ${finishedRun.warnCount}`);
-    assert.ok(finishedRun.errorCount >= 1, `Expected errorCount >= 1, got ${finishedRun.errorCount}`);
-    assert.ok(finishedRun.lineCount >= 4, `Expected lineCount >= 4, got ${finishedRun.lineCount}`);
+    assert.strictEqual(finishedRun.warnCount, 1, `Expected warnCount === 1, got ${finishedRun.warnCount}`);
+    assert.strictEqual(finishedRun.errorCount, 1, `Expected errorCount === 1 (--continue-on-error must not match), got ${finishedRun.errorCount}`);
+    assert.ok(finishedRun.lineCount >= 5, `Expected lineCount >= 5, got ${finishedRun.lineCount}`);
 
     const rawLogFullPath = path.join(tmpDir, finishedRun.logFile);
     assert.ok(fs.existsSync(rawLogFullPath), 'Raw log file must exist');
@@ -198,6 +199,29 @@ async function main() {
     });
     assert.strictEqual(failedEmailDigest.healthStatus, 'ACTION REQUIRED');
     assert.strictEqual(failedEmailDigest.summary.appEmailsFailed, 1);
+
+    // Action required: (d) skipped email due to missing credentials
+    const skippedEmail: EmailAuditRecord = {
+      id: 'mail-skip',
+      timestamp: inWindowIso,
+      category: 'account-request',
+      source: 'routes/requests',
+      to: ['approver@example.com'],
+      subject: 'Account Request',
+      transport: 'none',
+      status: 'skipped',
+      error: 'Azure credentials missing',
+    };
+    const skippedEmailDigest = buildDailyLogDigest({
+      runs: healthyRuns,
+      emails: [...windowData.emails, skippedEmail],
+      windowStart: baseWindowStart,
+      windowEnd: baseWindowEnd,
+      auditDir: tmpDir,
+      attachLogs: false,
+    });
+    assert.strictEqual(skippedEmailDigest.healthStatus, 'ACTION REQUIRED');
+    assert.strictEqual(skippedEmailDigest.summary.appEmailsFailed, 1);
 
     // Oversized raw log trimming
     const bigLines = Array.from({ length: 2000 }, (_, i) => `LINE_${String(i).padStart(4, '0')}: sample billing pipeline log payload`).join('\n');
