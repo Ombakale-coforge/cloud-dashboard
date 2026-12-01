@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { prisma } from '../db.ts';
 import { ClientSecretCredential } from '@azure/identity';
 import { recordEmailAudit } from '../../logging/auditLogger.ts';
+import { requireAuth, requireRole } from '../auth/middleware.ts';
 
 const router = Router();
 
@@ -475,12 +476,12 @@ const handleStatusUpdate = async (req: Request, res: Response) => {
   }
 };
 
-router.put('/:id/status', handleStatusUpdate);
-router.patch('/:id/status', handleStatusUpdate);
-router.put('/:id', handleStatusUpdate);
+router.put('/:id/status', requireAuth, requireRole('admin'), handleStatusUpdate);
+router.patch('/:id/status', requireAuth, requireRole('admin'), handleStatusUpdate);
+router.put('/:id', requireAuth, requireRole('admin'), handleStatusUpdate);
 
 // 4. Delete a request
-router.delete('/:id', async (req: Request, res: Response) => {
+router.delete('/:id', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     if (!prisma) {
       return res.status(503).json({ error: 'DB_ERROR', message: 'SQL Server database is not connected.' });
