@@ -14,7 +14,15 @@ BEGIN
         [subscription_id] NVARCHAR(100) NOT NULL,
         [subscription_name] NVARCHAR(255) NULL,
         [budget_name] NVARCHAR(255) NULL,
+        [budget_resource_id] NVARCHAR(450) NOT NULL,
+        [scope_type] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_scope] DEFAULT ('SUBSCRIPTION'),
+        [resource_group] NVARCHAR(255) NULL,
+        [category] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_cat] DEFAULT ('Cost'),
+        [filter_json] NVARCHAR(2048) NULL,
         [amount] DECIMAL(18,2) NULL,
+        [azure_current_spend] DECIMAL(18,2) NULL,
+        [azure_forecast_spend] DECIMAL(18,2) NULL,
+        [currency] NVARCHAR(16) NOT NULL CONSTRAINT [DF_azure_sub_budgets_curr] DEFAULT ('INR'),
         [time_grain] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_grain] DEFAULT ('Monthly'),
         [start_date] DATETIME2 NULL,
         [end_date] DATETIME2 NULL,
@@ -22,10 +30,13 @@ BEGIN
         [contact_emails] NVARCHAR(1024) NULL,
         [status] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_status] DEFAULT ('BUDGETED'),
         [error_message] NVARCHAR(1024) NULL,
+        [last_notified_threshold] NVARCHAR(32) NULL,
+        [last_notified_month] CHAR(7) NULL,
+        [last_notified_at] DATETIME2 NULL,
         [last_synced_at] DATETIME2 NOT NULL CONSTRAINT [DF_azure_sub_budgets_synced] DEFAULT SYSUTCDATETIME(),
         CONSTRAINT [PK_azure_subscription_budgets] PRIMARY KEY CLUSTERED ([id])
     );
-    CREATE UNIQUE NONCLUSTERED INDEX [azure_sub_budget_unique] ON [dbo].[azure_subscription_budgets]([subscription_id], [budget_name]);
+    CREATE UNIQUE NONCLUSTERED INDEX [azure_sub_budget_res_id_unique] ON [dbo].[azure_subscription_budgets]([budget_resource_id]);
     CREATE NONCLUSTERED INDEX [azure_sub_budget_sub_idx] ON [dbo].[azure_subscription_budgets]([subscription_id]);
 END;
 
@@ -92,6 +103,59 @@ IF COL_LENGTH('dbo.azure_daily_burst_alerts', 'min_cost_floor') IS NULL
 `;
 
     await client.$executeRawUnsafe(ddl);
+
+    // Upgrade existing azure_subscription_budgets tables in two separate batches
+    // because SQL Server compiles each batch before runtime column additions apply.
+    await client.$executeRawUnsafe(`
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'budget_resource_id') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [budget_resource_id] NVARCHAR(450) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'scope_type') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [scope_type] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_scope] DEFAULT ('SUBSCRIPTION');
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'resource_group') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [resource_group] NVARCHAR(255) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'category') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [category] NVARCHAR(32) NOT NULL CONSTRAINT [DF_azure_sub_budgets_cat] DEFAULT ('Cost');
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'filter_json') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [filter_json] NVARCHAR(2048) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'azure_current_spend') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [azure_current_spend] DECIMAL(18,2) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'azure_forecast_spend') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [azure_forecast_spend] DECIMAL(18,2) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'currency') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [currency] NVARCHAR(16) NOT NULL CONSTRAINT [DF_azure_sub_budgets_curr] DEFAULT ('INR');
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'last_notified_threshold') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [last_notified_threshold] NVARCHAR(32) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'last_notified_month') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [last_notified_month] CHAR(7) NULL;
+IF COL_LENGTH('dbo.azure_subscription_budgets', 'last_notified_at') IS NULL
+    ALTER TABLE [dbo].[azure_subscription_budgets] ADD [last_notified_at] DATETIME2 NULL;
+`);
+
+    await client.$executeRawUnsafe(`
+UPDATE [dbo].[azure_subscription_budgets]
+SET [budget_resource_id] = LOWER(LEFT([subscription_id] + '/' + ISNULL([budget_name], CAST([id] AS NVARCHAR(20))), 450))
+WHERE [budget_resource_id] IS NULL;
+
+IF COLUMNPROPERTY(OBJECT_ID('dbo.azure_subscription_budgets'), 'budget_resource_id', 'AllowsNull') = 1
+    ALTER TABLE [dbo].[azure_subscription_budgets] ALTER COLUMN [budget_resource_id] NVARCHAR(450) NOT NULL;
+
+IF EXISTS (
+    SELECT 1 FROM sys.key_constraints
+    WHERE name = 'azure_sub_budget_unique' AND parent_object_id = OBJECT_ID('dbo.azure_subscription_budgets')
+)
+    ALTER TABLE [dbo].[azure_subscription_budgets] DROP CONSTRAINT [azure_sub_budget_unique];
+ELSE IF EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = 'azure_sub_budget_unique' AND object_id = OBJECT_ID('dbo.azure_subscription_budgets')
+)
+    DROP INDEX [azure_sub_budget_unique] ON [dbo].[azure_subscription_budgets];
+
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = 'azure_sub_budget_res_id_unique' AND object_id = OBJECT_ID('dbo.azure_subscription_budgets')
+)
+    CREATE UNIQUE NONCLUSTERED INDEX [azure_sub_budget_res_id_unique] ON [dbo].[azure_subscription_budgets]([budget_resource_id]);
+`);
   } catch (err: any) {
     console.warn('[DB] Table creation check warning:', err.message);
   }

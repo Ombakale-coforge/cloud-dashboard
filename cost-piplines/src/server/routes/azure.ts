@@ -34,14 +34,86 @@ export function normalizeMonthlyBudgetLimit(amount: number, timeGrain?: string |
 }
 
 export function isActiveBudget(
-  b: { status: string; endDate?: Date | null; amount?: any },
+  b: { status: string; endDate?: Date | null; amount?: any; category?: string | null },
   now = new Date()
 ): boolean {
   return (
     b.status === 'BUDGETED' &&
     Number(b.amount || 0) > 0 &&
-    (!b.endDate || new Date(b.endDate) >= now)
+    (!b.endDate || new Date(b.endDate) >= now) &&
+    (!b.category || b.category.trim().toLowerCase() === 'cost')
   );
+}
+
+export function resolveBudgetSpend(
+  b: {
+    subscriptionId: string;
+    subscriptionName?: string | null;
+    scopeType?: string | null;
+    resourceGroup?: string | null;
+    azureCurrentSpend?: any;
+    lastSyncedAt?: Date | string | null;
+  },
+  ctx: {
+    effectiveMonth: string;
+    subSpendMap: Map<string, number>;
+    rgSpendMap: Map<string, number>;
+  }
+): number {
+  const syncMonth = b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString().slice(0, 7) : '';
+  if (
+    ctx.effectiveMonth &&
+    syncMonth === ctx.effectiveMonth &&
+    b.azureCurrentSpend !== null &&
+    b.azureCurrentSpend !== undefined
+  ) {
+    return Number(b.azureCurrentSpend);
+  }
+  if (b.scopeType === 'RESOURCE_GROUP' && b.resourceGroup) {
+    const rg = normKey(b.resourceGroup);
+    return (
+      ctx.rgSpendMap.get(`${normKey(b.subscriptionName)}|${rg}`) ??
+      ctx.rgSpendMap.get(`${normKey(b.subscriptionId)}|${rg}`) ??
+      0
+    );
+  }
+  return (
+    ctx.subSpendMap.get(normKey(b.subscriptionId)) ??
+    ctx.subSpendMap.get(normKey(b.subscriptionName)) ??
+    0
+  );
+}
+
+// Compute subscription-level total budget without double-counting RG sub-budgets or stacking Annual+Monthly caps on one sub
+export function computeSubscriptionLevelTotalBudget<
+  T extends {
+    subscriptionId: string;
+    scopeType?: string | null;
+    amount?: any;
+    timeGrain?: string | null;
+    endDate?: Date | null;
+    status: string;
+    category?: string | null;
+  },
+>(budgets: T[], now = new Date()): number {
+  const bySub = new Map<string, Array<{ amount: number; isMonthly: boolean }>>();
+  for (const b of budgets) {
+    if (!isActiveBudget(b, now) || b.scopeType === 'RESOURCE_GROUP') continue;
+    const subKey = normKey(b.subscriptionId);
+    const list = bySub.get(subKey) || [];
+    list.push({
+      amount: Number(b.amount || 0),
+      isMonthly: (b.timeGrain || 'Monthly').trim().toLowerCase() === 'monthly',
+    });
+    bySub.set(subKey, list);
+  }
+
+  let total = 0;
+  for (const list of bySub.values()) {
+    const monthly = list.filter((x) => x.isMonthly).map((x) => x.amount);
+    total += monthly.length > 0 ? Math.max(...monthly) : Math.max(...list.map((x) => x.amount));
+  }
+  return total;
 }
 
 // ponytail: azure_subscription_budgets has no scope/RG/tag filter metadata, so rolling up to the highest monthly-normalized active cap per subscription avoids multiplying whole-subscription spend across N sub-budgets until scope-level matching is added.
@@ -472,10 +544,13 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'governance_summary': {
-        const activeSubRecords = await prisma.azureReportBySubscription.findMany({
-          where: { reportRunId },
-          orderBy: { cost: 'desc' },
-        });
+        const [activeSubRecords, budgets] = await Promise.all([
+          prisma.azureReportBySubscription.findMany({
+            where: { reportRunId },
+            orderBy: { cost: 'desc' },
+          }),
+          prisma.azureSubscriptionBudget.findMany(),
+        ]);
 
         const effectiveMonth = targetMonth || getLatestMonth(activeSubRecords);
         const monthSubRecords = activeSubRecords.filter(
@@ -493,39 +568,63 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           0
         );
 
-        const budgets = await prisma.azureSubscriptionBudget.findMany();
-        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets);
+        const activeBudgets = budgets.filter((b) => isActiveBudget(b));
+        const subBudgetedSubIds = new Set<string>();
+        const subBudgetedKeySet = new Set<string>();
+        const allBudgetedSubIds = new Set<string>();
+        const rgOnlyBudgetedKeySet = new Set<string>();
 
-        const budgetedSubIdSet = new Set(rolledUpBudgets.map((b) => normKey(b.subscriptionId)));
-        const budgetedKeySet = new Set<string>();
-        for (const b of rolledUpBudgets) {
-          if (b.subscriptionId) budgetedKeySet.add(normKey(b.subscriptionId));
-          if (b.subscriptionName) budgetedKeySet.add(normKey(b.subscriptionName));
+        for (const b of activeBudgets) {
+          allBudgetedSubIds.add(normKey(b.subscriptionId));
+          if (b.scopeType !== 'RESOURCE_GROUP') {
+            subBudgetedSubIds.add(normKey(b.subscriptionId));
+            subBudgetedKeySet.add(normKey(b.subscriptionId));
+            if (b.subscriptionName) subBudgetedKeySet.add(normKey(b.subscriptionName));
+          }
         }
 
-        const permDeniedKeySet = new Set<string>();
-        for (const b of budgets) {
-          if (b.status !== 'PERMISSION_DENIED' && b.status !== 'ERROR') continue;
+        for (const b of activeBudgets) {
+          if (b.scopeType !== 'RESOURCE_GROUP') continue;
           const subIdKey = normKey(b.subscriptionId);
-          if (budgetedSubIdSet.has(subIdKey)) continue;
-          if (b.subscriptionId) permDeniedKeySet.add(subIdKey);
-          if (b.subscriptionName) permDeniedKeySet.add(normKey(b.subscriptionName));
+          if (subBudgetedSubIds.has(subIdKey)) continue;
+          rgOnlyBudgetedKeySet.add(subIdKey);
+          if (b.subscriptionName) rgOnlyBudgetedKeySet.add(normKey(b.subscriptionName));
         }
 
-        let budgetedInMonth = 0;
-        let permDeniedInMonth = 0;
+        const wrongTenantKeySet = new Set<string>();
+        const permDeniedKeySet = new Set<string>();
+        const notFoundKeySet = new Set<string>();
+        for (const b of budgets) {
+          const subIdKey = normKey(b.subscriptionId);
+          if (allBudgetedSubIds.has(subIdKey)) continue;
+          const keys = [subIdKey, normKey(b.subscriptionName)].filter(Boolean);
+          if (b.status === 'WRONG_TENANT') {
+            keys.forEach((k) => wrongTenantKeySet.add(k));
+          } else if (b.status === 'PERMISSION_DENIED' || b.status === 'ERROR') {
+            keys.forEach((k) => permDeniedKeySet.add(k));
+          } else if (b.status === 'NOT_FOUND') {
+            keys.forEach((k) => notFoundKeySet.add(k));
+          }
+        }
+
+        let subBudgetedInMonth = 0;
+        let rgOnlyBudgetedInMonth = 0;
+        let wrongTenantInMonth = 0;
+        let permDeniedOnlyInMonth = 0;
+        let notFoundInMonth = 0;
         let unbudgetedInMonth = 0;
+
         for (const sub of distinctMonthSubs) {
           const k = normKey(sub);
-          if (budgetedKeySet.has(k)) budgetedInMonth++;
-          else if (permDeniedKeySet.has(k)) permDeniedInMonth++;
+          if (subBudgetedKeySet.has(k)) subBudgetedInMonth++;
+          else if (rgOnlyBudgetedKeySet.has(k)) rgOnlyBudgetedInMonth++;
+          else if (wrongTenantKeySet.has(k)) wrongTenantInMonth++;
+          else if (permDeniedKeySet.has(k)) permDeniedOnlyInMonth++;
+          else if (notFoundKeySet.has(k)) notFoundInMonth++;
           else unbudgetedInMonth++;
         }
 
-        const totalBudgetAmount = rolledUpBudgets.reduce(
-          (sum, b) => sum + b.monthlyLimit,
-          0
-        );
+        const totalBudgetAmount = computeSubscriptionLevelTotalBudget(activeBudgets);
 
         return res.json({
           rootAccount: {
@@ -535,9 +634,12 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           },
           selectedMonth: effectiveMonth,
           totalAccounts: distinctMonthSubs.length,
-          budgetedAccounts: budgetedInMonth,
+          budgetedAccounts: subBudgetedInMonth,
+          rgOnlyBudgetedAccounts: rgOnlyBudgetedInMonth,
           unbudgetedAccounts: unbudgetedInMonth,
-          permissionDeniedAccounts: permDeniedInMonth,
+          permissionDeniedAccounts: permDeniedOnlyInMonth + wrongTenantInMonth,
+          wrongTenantAccounts: wrongTenantInMonth,
+          notFoundAccounts: notFoundInMonth,
           totalBudgetedSpend: Math.round(totalBudgetAmount * 100) / 100,
           activeSpend: Math.round(currentMonthSpend * 100) / 100,
           currency: 'INR',
@@ -545,7 +647,7 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'budgets_overview': {
-        const [budgets, allSubRecords] = await Promise.all([
+        const [budgets, allSubRecords, allRgRecords] = await Promise.all([
           prisma.azureSubscriptionBudget.findMany({
             where: { status: 'BUDGETED' },
             orderBy: { amount: 'desc' },
@@ -553,27 +655,46 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           prisma.azureReportBySubscription.findMany({
             where: { reportRunId },
           }),
+          prisma.azureReportByResourceGroup.findMany({
+            where: { reportRunId },
+          }),
         ]);
 
         const effectiveMonth = targetMonth || getLatestMonth(allSubRecords);
-        const spendMap = new Map<string, number>();
+
+        const subSpendMap = new Map<string, number>();
         for (const s of allSubRecords) {
           if (effectiveMonth && s.month !== effectiveMonth) continue;
           const k = normKey(s.subscription);
-          spendMap.set(k, (spendMap.get(k) || 0) + Number(s.cost));
+          subSpendMap.set(k, (subSpendMap.get(k) || 0) + Number(s.cost));
         }
 
-        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets).sort(
-          (a, b) => b.monthlyLimit - a.monthlyLimit
-        );
+        const rgSpendMap = new Map<string, number>();
+        for (const r of allRgRecords) {
+          if (effectiveMonth && r.month !== effectiveMonth) continue;
+          const k = `${normKey(r.subscription)}|${normKey(r.resourceGroup)}`;
+          rgSpendMap.set(k, (rgSpendMap.get(k) || 0) + Number(r.cost));
+        }
 
-        const mapped = rolledUpBudgets.map((b) => {
-          const actualSpend =
-            spendMap.get(normKey(b.subscriptionId)) ??
-            spendMap.get(normKey(b.subscriptionName)) ??
-            0;
-          const limit = b.monthlyLimit;
+        const activeBudgets = budgets
+          .filter((b) => isActiveBudget(b))
+          .sort((a, b) => {
+            const diff = Number(b.amount || 0) - Number(a.amount || 0);
+            if (diff !== 0) return diff;
+            if (a.scopeType === b.scopeType) return 0;
+            return a.scopeType === 'SUBSCRIPTION' ? -1 : 1;
+          });
+
+        const mapped = activeBudgets.map((b) => {
+          const actualSpend = resolveBudgetSpend(b, {
+            effectiveMonth,
+            subSpendMap,
+            rgSpendMap,
+          });
+          const limit = Number(b.amount || 0);
           const percentUsed = limit > 0 ? Math.round((actualSpend / limit) * 1000) / 10 : 0;
+          const isRg = b.scopeType === 'RESOURCE_GROUP' && Boolean(b.resourceGroup);
+          const syncMonth = b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString().slice(0, 7) : '';
 
           let status = 'On Track';
           if (percentUsed > 100) {
@@ -586,8 +707,19 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             'Linked Account': b.subscriptionName || b.subscriptionId,
             'Account ID': b.subscriptionId,
             'Budget Name': b.budgetName || 'Default Budget',
+            'Scope Type': isRg ? 'RESOURCE_GROUP' : 'SUBSCRIPTION',
+            Scope: isRg ? `RG: ${b.resourceGroup}` : 'Subscription',
+            'Resource Group': b.resourceGroup || '',
+            'Time Grain': b.timeGrain || 'Monthly',
             'Budget Limit': Math.round(limit * 100) / 100,
             'Actual Spend': Math.round(actualSpend * 100) / 100,
+            'Forecast Spend':
+              effectiveMonth &&
+              syncMonth === effectiveMonth &&
+              b.azureForecastSpend !== null &&
+              b.azureForecastSpend !== undefined
+                ? Math.round(Number(b.azureForecastSpend) * 100) / 100
+                : null,
             '% Utilized': percentUsed,
             Status: status,
             'Permission Error': b.errorMessage || '',
@@ -611,40 +743,49 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           (s) => !effectiveMonth || s.month === effectiveMonth
         );
 
-        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets);
+        const activeBudgets = budgets.filter((b) => isActiveBudget(b));
         const budgetedKeys = new Set<string>();
-        for (const b of rolledUpBudgets) {
-          if (b.subscriptionId) budgetedKeys.add(normKey(b.subscriptionId));
+        const budgetedSubIds = new Set<string>();
+        for (const b of activeBudgets) {
+          if (b.subscriptionId) {
+            budgetedSubIds.add(normKey(b.subscriptionId));
+            budgetedKeys.add(normKey(b.subscriptionId));
+          }
           if (b.subscriptionName) budgetedKeys.add(normKey(b.subscriptionName));
         }
 
-        const permDeniedMap = new Map<string, string>();
+        const issueMap = new Map<string, { status: string; errorMessage: string }>();
         const subIdByName = new Map<string, string>();
         for (const b of budgets) {
           if (b.subscriptionName && b.subscriptionId && !subIdByName.has(normKey(b.subscriptionName))) {
             subIdByName.set(normKey(b.subscriptionName), b.subscriptionId);
           }
-          if (b.status !== 'PERMISSION_DENIED' && b.status !== 'ERROR') continue;
           const subIdKey = normKey(b.subscriptionId);
-          const subNameKey = normKey(b.subscriptionName);
-          if (budgetedKeys.has(subIdKey) || (subNameKey && budgetedKeys.has(subNameKey))) continue;
-          const errMsg = b.errorMessage || '';
-          if (subIdKey) permDeniedMap.set(subIdKey, errMsg);
-          if (subNameKey) permDeniedMap.set(subNameKey, errMsg);
+          if (budgetedSubIds.has(subIdKey)) continue;
+
+          let uiStatus = '';
+          if (b.status === 'WRONG_TENANT') uiStatus = 'Wrong Tenant';
+          else if (b.status === 'NOT_FOUND') uiStatus = 'Not Found';
+          else if (b.status === 'PERMISSION_DENIED' || b.status === 'ERROR') uiStatus = 'Permission Denied';
+          if (!uiStatus) continue;
+
+          const entry = { status: uiStatus, errorMessage: b.errorMessage || '' };
+          if (subIdKey) issueMap.set(subIdKey, entry);
+          if (b.subscriptionName) issueMap.set(normKey(b.subscriptionName), entry);
         }
 
         const mapped = activeSubRecords
           .filter((s) => !budgetedKeys.has(normKey(s.subscription)))
           .map((s) => {
             const k = normKey(s.subscription);
-            const isPermDenied = permDeniedMap.has(k);
+            const issue = issueMap.get(k);
             return {
               'Linked Account': s.subscription,
               'Account ID': subIdByName.get(k) || s.subscription,
               Cost: Math.round(Number(s.cost) * 100) / 100,
-              Status: isPermDenied ? 'Permission Denied' : 'Unbudgeted',
+              Status: issue ? issue.status : 'Unbudgeted',
               'Error Message':
-                permDeniedMap.get(k) || 'No active Azure budget defined for this subscription.',
+                issue?.errorMessage || 'No active Azure budget defined for this subscription.',
             };
           });
 
