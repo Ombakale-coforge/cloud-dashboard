@@ -20,7 +20,6 @@ const DEFAULT_ADMIN_EMAILS = [
   'omparashuram.b@coforge.com',
   'jayant.goyal@coforge.com',
   'ankit.a@coforge.com',
-  'Rajiv.Khanayat@coforge.com',
   'Dikeshreddy.sn@coforge.com',
   'Kumar.Rajesh@coforge.com',
 ];

@@ -128,8 +128,13 @@ export function LinkedAccountsPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters & Search
+  const initialStatusParam = (searchParams.get("status") || "").toUpperCase();
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "SUSPENDED">("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "SUSPENDED">(
+    initialStatusParam === "ACTIVE" || initialStatusParam === "SUSPENDED"
+      ? (initialStatusParam as "ACTIVE" | "SUSPENDED")
+      : "ALL"
+  );
   const [budgetFilter, setBudgetFilter] = useState<"ALL" | "BUDGETED" | "UNBUDGETED">("ALL");
   const [createdFilter, setCreatedFilter] = useState<"ALL" | "THIS_WEEK" | "NEWEST">(
     initialFilterParam === "new-this-week" ? "THIS_WEEK" : "ALL"

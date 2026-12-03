@@ -443,6 +443,33 @@ async function fetchBudgets(
 // ---------------------------------------------------------------------------
 // Step 4: Organization & Budget Governance Insights
 // ---------------------------------------------------------------------------
+function extractBudgetLinkedAccountIds(budget: any): string[] {
+  const ids = new Set<string>();
+  const filterIds = budget?.CostFilters?.LinkedAccount;
+  if (Array.isArray(filterIds)) {
+    for (const id of filterIds) {
+      if (id) ids.add(String(id).trim());
+    }
+  }
+  const walkExpr = (expr: any) => {
+    if (!expr || typeof expr !== "object") return;
+    if (expr.Dimensions?.Key === "LINKED_ACCOUNT" && Array.isArray(expr.Dimensions.Values)) {
+      for (const v of expr.Dimensions.Values) {
+        if (v) ids.add(String(v).trim());
+      }
+    }
+    if (Array.isArray(expr.And)) expr.And.forEach(walkExpr);
+    if (Array.isArray(expr.Or)) expr.Or.forEach(walkExpr);
+    if (expr.Not) walkExpr(expr.Not);
+  };
+  walkExpr(budget?.FilterExpression);
+  return Array.from(ids);
+}
+
+function isOrgAggregateBudget(budgetName: string, linkedIds: string[]): boolean {
+  return linkedIds.length === 0 || /^org[-_\s]?total/i.test(budgetName.trim());
+}
+
 function buildOrganizationGovernance({
   fullAccountDetails,
   budgets,
@@ -480,7 +507,8 @@ function buildOrganizationGovernance({
   const suspendedAccountsCount = suspendedList.length;
 
   const budgetOverviewRows: any[] = [];
-  let sumBudgetLimits = 0;
+  let perAccountBudgetLimits = 0;
+  let orgAggregateBudgetLimits = 0;
   const budgetedAccountIds = new Set<string>();
   const budgetedAccountNames = new Set<string>();
 
@@ -493,12 +521,16 @@ function buildOrganizationGovernance({
     const isExceeded = pct >= 100;
     const thresholdStatus = isExceeded ? "Exceeded (1)" : pct >= 80 ? "Warning" : "OK";
 
-    sumBudgetLimits += limit;
-
-    if (b.CostFilters?.LinkedAccount) {
-      b.CostFilters.LinkedAccount.forEach((id: string) => budgetedAccountIds.add(id));
+    const linkedIds = extractBudgetLinkedAccountIds(b);
+    const isOrgWide = isOrgAggregateBudget(name, linkedIds);
+    // Avoid double-counting org-wide total budgets on top of per-account budgets
+    if (isOrgWide) {
+      orgAggregateBudgetLimits += limit;
+    } else {
+      perAccountBudgetLimits += limit;
+      linkedIds.forEach((id) => budgetedAccountIds.add(id));
+      budgetedAccountNames.add(name.toLowerCase().trim());
     }
-    budgetedAccountNames.add(name.toLowerCase().trim());
 
     budgetOverviewRows.push({
       "Budget Name": name,
@@ -510,6 +542,9 @@ function buildOrganizationGovernance({
       "Health Status": isExceeded ? "Alert" : "Healthy",
     });
   }
+
+  const sumBudgetLimits =
+    perAccountBudgetLimits > 0 ? perAccountBudgetLimits : orgAggregateBudgetLimits;
 
   let accountsWithBudgetCount = 0;
   let activeSpendTotal = 0;

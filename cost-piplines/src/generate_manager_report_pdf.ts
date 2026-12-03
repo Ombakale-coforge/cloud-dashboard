@@ -273,10 +273,34 @@ async function fetchReportDataFromAwsSdk(): Promise<ReportData> {
     nextToken = bRes.NextToken;
   } while (nextToken);
 
+  const extractLinkedIds = (b: any): string[] => {
+    const ids = new Set<string>(Array.isArray(b?.CostFilters?.LinkedAccount) ? b.CostFilters.LinkedAccount : []);
+    const walk = (expr: any) => {
+      if (!expr || typeof expr !== 'object') return;
+      if (expr.Dimensions?.Key === 'LINKED_ACCOUNT' && Array.isArray(expr.Dimensions.Values)) {
+        expr.Dimensions.Values.forEach((v: string) => v && ids.add(String(v).trim()));
+      }
+      if (Array.isArray(expr.And)) expr.And.forEach(walk);
+      if (Array.isArray(expr.Or)) expr.Or.forEach(walk);
+      if (expr.Not) walk(expr.Not);
+    };
+    walk(b?.FilterExpression);
+    return Array.from(ids);
+  };
+
+  let perAccountBudgetTotal = 0;
+  let orgWideBudgetTotal = 0;
+  for (const b of rawBudgets) {
+    const lim = parseFloat(b.BudgetLimit?.Amount) || 0;
+    const ids = extractLinkedIds(b);
+    if (ids.length === 0 || /^org[-_\s]?total/i.test(String(b.BudgetName || '').trim())) {
+      orgWideBudgetTotal += lim;
+    } else {
+      perAccountBudgetTotal += lim;
+    }
+  }
   const totalBudget = Number(
-    rawBudgets
-      .reduce((sum, b) => sum + (parseFloat(b.BudgetLimit?.Amount) || 0), 0)
-      .toFixed(2)
+    (perAccountBudgetTotal > 0 ? perAccountBudgetTotal : orgWideBudgetTotal).toFixed(2)
   );
   const remainingBudget = Math.max(0, Number((totalBudget - currentMonthSpend).toFixed(2)));
   const netVariance = Number((totalBudget - currentMonthSpend).toFixed(2));

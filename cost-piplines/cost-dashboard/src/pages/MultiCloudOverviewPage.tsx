@@ -640,6 +640,7 @@ export function MultiCloudOverviewPage() {
     (awsBudgets || []).forEach((b) => {
       if (!b || !b["Budget Name"]) return;
       const name = b["Budget Name"];
+      if (/^org[-_\s]?total/i.test(name.trim())) return;
       const { targetId } = resolveAwsTarget(b["Account ID"], name);
       const id = targetId || b["Account ID"] || "";
       const spend = Number(b["Current Used"] ?? b["Current Spend"] ?? 0);
@@ -686,6 +687,7 @@ export function MultiCloudOverviewPage() {
     (awsBudgets || []).forEach((b) => {
       if (!b || !b["Budget Name"]) return;
       const name = b["Budget Name"];
+      if (/^org[-_\s]?total/i.test(name.trim())) return;
       const { targetId } = resolveAwsTarget(b["Account ID"], name);
       const id = targetId || b["Account ID"] || "";
       const limit = Number(b.Limit ?? b["Budget Limit"] ?? 0);

@@ -109,6 +109,18 @@ export interface AzureMomChange {
 // ---------------------------------------------------------------------
 // AWS Governance & Budgets types
 // ---------------------------------------------------------------------
+export interface SuspendedChargingAccount {
+    linkedAccountId: string;
+    accountName: string;
+    status: string;
+    email?: string | null;
+    ownerName?: string | null;
+    totalSpend: number;
+    latestMonthSpend: number;
+    lastChargedMonth: string;
+    monthlyBreakdown: Array<{ month: string; cost: number }>;
+}
+
 export interface GovernanceSummary {
     totalAccounts: number;
     activeAccounts: number;
@@ -125,6 +137,7 @@ export interface GovernanceSummary {
     suspendedAccountsChargingCount: number;
     suspendedAccountsSpendTotal: number;
     suspendedPeriodLabel: string;
+    suspendedChargingAccounts?: SuspendedChargingAccount[];
     newAccountsCurrentWeekCount?: number;
     currentWeekLabel?: string;
 }

@@ -831,12 +831,123 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'governance_summary': {
-        const [record, linkedAccs, orgMetaMap] = await Promise.all([
+        const [record, linkedAccs, orgMetaMap, budgetsOverview, allAccountCosts] = await Promise.all([
           prisma.awsGovernanceSummary.findFirst({ where: { reportRunId } }),
           prisma.awsLinkedAccount.findMany({ where: { accountId: accountContext.account.id } }),
           getOrgAccountsMetadata(accountContext.account.configId, accountContext.account.id),
+          prisma.awsBudgetOverview.findMany({
+            where: { reportRunId },
+            select: { budgetName: true, limitAmount: true },
+          }),
+          prisma.awsCostByLinkedAccount.findMany({
+            where: { reportRunId },
+            select: { linkedAccount: true, month: true, cost: true },
+          }),
         ]);
         if (!record) return res.json(null);
+
+        // Exclude org-wide aggregate budgets (e.g. org-total-all-accounts) when per-account budgets exist
+        const isOrgTotalBudget = (name: string) => /^org[-_\s]?total/i.test(String(name || '').trim());
+        const perAccountBudgetSum = budgetsOverview
+          .filter((b) => !isOrgTotalBudget(b.budgetName))
+          .reduce((sum, b) => sum + Number(b.limitAmount || 0), 0);
+        const effectiveSumBudgetLimits =
+          perAccountBudgetSum > 0
+            ? Number(perAccountBudgetSum.toFixed(2))
+            : Number(record.sumBudgetLimits);
+
+        // Build detailed list of suspended accounts that incurred charges in the run window
+        const costsByAccountKey = new Map<string, Map<string, number>>();
+        for (const c of allAccountCosts) {
+          const val = Number(c.cost || 0);
+          if (val <= 0) continue;
+          if (!costsByAccountKey.has(c.linkedAccount)) {
+            costsByAccountKey.set(c.linkedAccount, new Map());
+          }
+          const mMap = costsByAccountKey.get(c.linkedAccount)!;
+          mMap.set(c.month, (mMap.get(c.month) || 0) + val);
+        }
+
+        const dirById = new Map(linkedAccs.map((la) => [la.linkedAccountId, la]));
+        const suspendedCandidates: Array<{
+          linkedAccountId: string;
+          accountName: string;
+          status: string;
+          email?: string | null;
+          ownerName?: string | null;
+        }> =
+          orgMetaMap.size > 0
+            ? Array.from(orgMetaMap.values())
+                .filter((m) => {
+                  const st = String(m.status || '').toUpperCase();
+                  return st === 'SUSPENDED' || st === 'PENDING_CLOSURE';
+                })
+                .map((m) => ({
+                  linkedAccountId: m.id,
+                  accountName: m.name || dirById.get(m.id)?.name || m.id,
+                  status: String(m.status || 'SUSPENDED').toUpperCase(),
+                  email: m.email || null,
+                  ownerName: m.ownerName || null,
+                }))
+            : linkedAccs
+                .filter((la) => {
+                  const st = String(la.status || '').toUpperCase();
+                  return st === 'SUSPENDED' || st === 'PENDING_CLOSURE';
+                })
+                .map((la) => ({
+                  linkedAccountId: la.linkedAccountId,
+                  accountName: la.name || la.linkedAccountId,
+                  status: String(la.status || 'SUSPENDED').toUpperCase(),
+                  email: null,
+                  ownerName: null,
+                }));
+
+        const effectiveMonth =
+          targetMonth && targetMonth.match(/^\d{4}-\d{2}$/) ? targetMonth : record.selectedMonth;
+
+        const suspendedChargingAccounts = suspendedCandidates
+          .map((cand) => {
+            const byMonth =
+              costsByAccountKey.get(cand.linkedAccountId) ||
+              costsByAccountKey.get(cand.accountName);
+            if (!byMonth || byMonth.size === 0) return null;
+            const monthlyBreakdown = Array.from(byMonth.entries())
+              .map(([month, cost]) => ({ month, cost: Number(cost.toFixed(2)) }))
+              .filter((entry) => entry.cost > 0)
+              .sort((a, b) => a.month.localeCompare(b.month));
+            if (monthlyBreakdown.length === 0) return null;
+            const totalSpend = Number(
+              monthlyBreakdown.reduce((sum, entry) => sum + entry.cost, 0).toFixed(2)
+            );
+            const latestMonthSpend = Number((byMonth.get(effectiveMonth) || 0).toFixed(2));
+            const lastChargedMonth = monthlyBreakdown[monthlyBreakdown.length - 1].month;
+            return {
+              linkedAccountId: cand.linkedAccountId,
+              accountName: cand.accountName,
+              status: cand.status,
+              email: cand.email,
+              ownerName: cand.ownerName,
+              totalSpend,
+              latestMonthSpend,
+              lastChargedMonth,
+              monthlyBreakdown,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+          .sort((a, b) => b.totalSpend - a.totalSpend);
+
+        const effectiveSuspendedChargingCount =
+          orgMetaMap.size > 0
+            ? suspendedChargingAccounts.length
+            : record.suspendedAccountsChargingCount;
+        const effectiveSuspendedSpendTotal =
+          orgMetaMap.size > 0
+            ? Number(
+                suspendedChargingAccounts
+                  .reduce((sum, item) => sum + item.totalSpend, 0)
+                  .toFixed(2)
+              )
+            : Number(record.suspendedAccountsSpendTotal);
 
         const { weekStart, weekEnd, weekLabel } = getCurrentWeekBounds();
         const minuteBucketCounts = new Map<string, number>();
@@ -902,10 +1013,11 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             spendUnderBudget: Number(underBudget.toFixed(2)),
             spendWithNoBudget: Number(noBudget.toFixed(2)),
             shareSpendUncoveredPct: shareUncovered,
-            sumBudgetLimits: Number(record.sumBudgetLimits),
-            suspendedAccountsChargingCount: record.suspendedAccountsChargingCount,
-            suspendedAccountsSpendTotal: Number(record.suspendedAccountsSpendTotal),
+            sumBudgetLimits: effectiveSumBudgetLimits,
+            suspendedAccountsChargingCount: effectiveSuspendedChargingCount,
+            suspendedAccountsSpendTotal: effectiveSuspendedSpendTotal,
             suspendedPeriodLabel: record.suspendedPeriodLabel,
+            suspendedChargingAccounts,
             newAccountsCurrentWeekCount,
             currentWeekLabel: weekLabel,
           });
@@ -923,10 +1035,11 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           spendUnderBudget: Number(record.spendUnderBudget),
           spendWithNoBudget: Number(record.spendWithNoBudget),
           shareSpendUncoveredPct: Number(record.shareSpendUncoveredPct),
-          sumBudgetLimits: Number(record.sumBudgetLimits),
-          suspendedAccountsChargingCount: record.suspendedAccountsChargingCount,
-          suspendedAccountsSpendTotal: Number(record.suspendedAccountsSpendTotal),
+          sumBudgetLimits: effectiveSumBudgetLimits,
+          suspendedAccountsChargingCount: effectiveSuspendedChargingCount,
+          suspendedAccountsSpendTotal: effectiveSuspendedSpendTotal,
           suspendedPeriodLabel: record.suspendedPeriodLabel,
+          suspendedChargingAccounts,
           newAccountsCurrentWeekCount,
           currentWeekLabel: weekLabel,
         });
