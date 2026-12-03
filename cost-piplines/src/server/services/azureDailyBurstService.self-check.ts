@@ -112,6 +112,57 @@ const PREV_MONTH = '2026-10'; // 31 days
   const unmapped = resolveBurstRecipients('sub-unknown', 'Mystery Sub', budgets, ['fallback@company.com']);
   assert.equal(unmapped.usedFallback, true);
   assert.deepEqual(unmapped.recipients, ['fallback@company.com']);
+
+  // 2b. Hybrid waterfall in resolveBurstRecipients (Manual + Azure ARM contacts + Tags, then RBAC fallback)
+  const merged = resolveBurstRecipients('sub-a', 'Prod Core', budgets, ['fallback@company.com'], {
+    syncedAzureBudgets: [
+      {
+        subscriptionId: 'sub-a',
+        subscriptionName: 'Prod Core',
+        status: 'BUDGETED',
+        amount: 50000,
+        contactEmails: JSON.stringify(['arm-alert@company.com', 'owner1@company.com']),
+      },
+    ],
+    ownerDirectory: new Map([
+      [
+        'sub-a',
+        {
+          subscriptionId: 'sub-a',
+          subscriptionName: 'Prod Core',
+          subTagEmails: ['tag-lead@company.com'],
+          rgTagEmailsByRg: new Map(),
+          rbacSubOwnerEmails: ['rbac-only@company.com'],
+          rbacRgOwnerEmailsByRg: new Map(),
+        },
+      ],
+    ]),
+  });
+  assert.equal(merged.usedFallback, false);
+  assert.deepEqual(merged.recipients, [
+    'owner1@company.com',
+    'owner2@company.com',
+    'arm-alert@company.com',
+    'tag-lead@company.com',
+  ]);
+
+  const rbacBurst = resolveBurstRecipients('sub-rbac-only', 'RBAC Burst Sub', budgets, ['fallback@company.com'], {
+    ownerDirectory: new Map([
+      [
+        'sub-rbac-only',
+        {
+          subscriptionId: 'sub-rbac-only',
+          subscriptionName: 'RBAC Burst Sub',
+          subTagEmails: [],
+          rgTagEmailsByRg: new Map(),
+          rbacSubOwnerEmails: ['sub-rbac-owner@company.com'],
+          rbacRgOwnerEmailsByRg: new Map(),
+        },
+      ],
+    ]),
+  });
+  assert.equal(rbacBurst.usedFallback, false);
+  assert.deepEqual(rbacBurst.recipients, ['sub-rbac-owner@company.com']);
 }
 
 // 3. Email rendering sanity check
