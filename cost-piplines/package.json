@@ -26,6 +26,7 @@
     "report:email:scheduled": "tsx src/cron_manager_report.ts",
     "budgets:daily": "tsx src/send_daily_budget_emails.ts",
     "budgets:evaluate": "tsx src/send_daily_budget_emails.ts --thresholds",
+    "test:budgets": "tsx src/server/services/accountBudgetService.self-check.ts",
     "test:report": "tsx src/azure_cost_report/self-check.ts",
     "alerts:burst": "tsx src/send_azure_daily_burst_alerts.ts",
     "alerts:burst:preview": "tsx src/send_azure_daily_burst_alerts.ts --dry-run",

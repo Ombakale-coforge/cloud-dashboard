@@ -18,7 +18,6 @@ import {
   normalizeEmailList,
   resolveAccountSpecificTopServices,
   sendAccountUsageEmail,
-  shouldSendThresholdAlert,
 } from './server/services/accountBudgetService.ts';
 import { startPipelineRunCapture } from './logging/auditLogger.ts';
 
@@ -52,39 +51,42 @@ function parseCliArgs() {
 }
 
 async function runThresholdsMode(provider: string, month: string | undefined, dryRun: boolean): Promise<number> {
+  const summary = await evaluateAndNotifyAllAccountBudgets({ provider, month, dryRun });
+  const ccStr = summary.ccEmails.length > 0 ? summary.ccEmails.join(', ') : 'none';
+
   if (dryRun) {
-    const active = (await getEnrichedBudgets(provider, month)).filter((b) => b.isActive);
-    let wouldTrigger = 0;
-    for (const item of active) {
-      const willSend = shouldSendThresholdAlert(
-        item.thresholdCrossed,
-        item.evaluationMonth,
-        item.lastNotifiedThreshold,
-        item.lastNotifiedMonth
-      );
-      if (willSend) wouldTrigger++;
-      const recipients = normalizeEmailList(item.alertEmails?.length ? item.alertEmails : item.alertEmail);
+    for (const item of summary.evaluations) {
+      const budgetLabel = item.budgetName ? ` "${item.budgetName}"` : '';
+      const scopePart = item.scopeLabel && item.scopeLabel !== 'Subscription' ? ` [${item.scopeLabel}]` : '';
+      const srcTag = item.recipientSources.length > 0 ? item.recipientSources.join('+') : 'none';
       console.log(
-        `[DRY-RUN][threshold] ${item.cloudProvider.toUpperCase()} "${item.accountName}" (${item.accountId}): ` +
-          `${item.percentUsed.toFixed(1)}% (${item.status}) | trigger=${willSend} | to=${recipients.join(', ')}`
+        `[DRY-RUN][threshold][${item.budgetSource}] ${item.cloudProvider.toUpperCase()} "${item.accountName}"${budgetLabel}${scopePart} (${item.accountId}): ` +
+          `${item.percentUsed.toFixed(1)}% (${item.thresholdCrossed || 'NORMAL'}) | trigger=${item.wouldTrigger} | ` +
+          `to=${item.recipients.join(', ') || 'NONE'} (sources=${srcTag}${item.usedFallback ? ', fallback' : ''}) | cc=${ccStr}`
       );
     }
-    console.log(`[DRY-RUN] Threshold summary: ${active.length} active, ${wouldTrigger} would trigger.`);
+    console.log(
+      `[DRY-RUN] Threshold summary: ${summary.evaluatedCount} active, ` +
+        `${summary.breachedCount} breached, ${summary.triggeredCount} would trigger.`
+    );
     return 0;
   }
 
-  const summary = await evaluateAndNotifyAllAccountBudgets({ provider, month });
   let failed = 0;
   for (const r of summary.results) {
     if (!r.emailResult?.sent) failed++;
+    const budgetLabel = r.budgetName ? ` "${r.budgetName}"` : '';
+    const scopePart = r.scopeLabel && r.scopeLabel !== 'Subscription' ? ` [${r.scopeLabel}]` : '';
+    const srcTag = r.recipientSources.length > 0 ? r.recipientSources.join('+') : 'none';
     console.log(
-      `[threshold] ${r.cloudProvider.toUpperCase()} "${r.accountName}" (${r.thresholdCrossed}): ` +
-        `sent=${Boolean(r.emailResult?.sent)} via=${r.emailResult?.transport || 'none'}`
+      `[threshold][${r.budgetSource}] ${r.cloudProvider.toUpperCase()} "${r.accountName}"${budgetLabel}${scopePart} (${r.thresholdCrossed}): ` +
+        `sent=${Boolean(r.emailResult?.sent)} via=${r.emailResult?.transport || 'none'} | ` +
+        `to=${r.recipients.join(', ')} (sources=${srcTag}${r.usedFallback ? ', fallback' : ''}) | cc=${ccStr}`
     );
   }
   console.log(
     `Threshold evaluation finished: ${summary.evaluatedCount} active, ` +
-      `${summary.breachedCount} breached, ${summary.triggeredCount} triggered.`
+      `${summary.breachedCount} breached, ${summary.triggeredCount} triggered (${summary.sentCount} sent, ${summary.failedCount} failed).`
   );
   return failed > 0 ? 1 : 0;
 }
