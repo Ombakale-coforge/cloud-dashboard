@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import {
   buildAzureOwnershipIndex,
+  buildAzureSubscriptionOwnerDirectory,
   extractEmails,
   normalizeSubscriptionId,
+  resolveAzureAlertRecipients,
+  resolveAzureFallbackEmails,
+  resolveGlobalAlertCcEmails,
   type RawRgRow,
   type RawRbacRow,
   type RawSubRow,
@@ -109,6 +113,123 @@ function runSelfCheck() {
   // Resource-level RBAC scope and unrelated users should not appear
   assert.equal(index.get('vmonly@coforge.com'), undefined);
   assert.equal(index.get('stranger@coforge.com'), undefined);
+
+  // 4. Reverse subscription owner directory (excluding ServicePrincipal by principalType and @odata.type)
+  const dirSubs: RawSubRow[] = [
+    {
+      subscriptionId: 'sub-curated',
+      name: 'Curated Sub',
+      tags: { Owner: 'sub-tag@coforge.com' },
+    },
+    {
+      subscriptionId: 'sub-rbac',
+      name: 'RBAC Only Sub',
+      tags: {},
+    },
+    {
+      subscriptionId: 'sub-empty',
+      name: 'Cross Tenant Sub',
+      tags: {},
+    },
+  ];
+  const dirRgs: RawRgRow[] = [
+    {
+      subscriptionId: 'sub-curated',
+      name: 'RG-App',
+      tags: { 'Project Owner': 'rg-tag@coforge.com' },
+    },
+  ];
+  const dirRbac: RawRbacRow[] = [
+    { subscriptionId: 'sub-curated', scope: '/subscriptions/sub-curated', principalId: 'p-rbac-human', principalType: 'User' },
+    { subscriptionId: 'sub-rbac', scope: '/subscriptions/sub-rbac', principalId: 'p-rbac-human', principalType: 'User' },
+    { subscriptionId: 'sub-rbac', scope: '/subscriptions/sub-rbac', principalId: 'p-rbac-admin', principalType: 'User' },
+    { subscriptionId: 'sub-rbac', scope: '/subscriptions/sub-rbac', principalId: 'p-sp-1', principalType: 'ServicePrincipal' },
+    { subscriptionId: 'sub-rbac', scope: '/subscriptions/sub-rbac', principalId: 'p-sp-2', principalType: 'User' },
+    { subscriptionId: 'sub-rbac', scope: '/subscriptions/sub-rbac/resourceGroups/RG-Only', principalId: 'p-rg-rbac', principalType: 'Group' },
+  ];
+  const dirPrincipals = new Map<string, ResolvedPrincipal>([
+    ['p-rbac-human', { displayName: 'Human', emailOrUpn: 'rbac-human@coforge.com', odataType: '#microsoft.graph.user' }],
+    ['p-rbac-admin', { displayName: 'Central IT', emailOrUpn: 'central-it@coforge.com', odataType: '#microsoft.graph.user' }],
+    ['p-sp-1', { displayName: 'SP1', emailOrUpn: 'sp1@coforge.com', odataType: '#microsoft.graph.servicePrincipal' }],
+    ['p-sp-2', { displayName: 'SP2', emailOrUpn: 'sp2@coforge.com', odataType: '#microsoft.graph.servicePrincipal' }],
+    ['p-rg-rbac', { displayName: 'RG Group', emailOrUpn: 'rg-group@coforge.com', odataType: '#microsoft.graph.group' }],
+  ]);
+
+  const ownerDir = buildAzureSubscriptionOwnerDirectory(dirSubs, dirRgs, dirRbac, dirPrincipals);
+  const rbacEntry = ownerDir.get('sub-rbac')!;
+  assert.deepEqual(rbacEntry.rbacSubOwnerEmails, ['rbac-human@coforge.com', 'central-it@coforge.com']);
+  assert.deepEqual(rbacEntry.rbacRgOwnerEmailsByRg.get('rg-only'), ['rg-group@coforge.com']);
+
+  // 5. Hybrid Recipient Waterfall:
+  // (a) Curated union: Manual + Azure ARM contacts + RG/Sub Tags, WITHOUT pulling RBAC Owners
+  const curatedRes = resolveAzureAlertRecipients({
+    subscriptionId: '/subscriptions/sub-curated',
+    subscriptionName: 'Curated Sub',
+    resourceGroup: 'RG-App',
+    budgetContactEmails: '["arm-contact@coforge.com", "manual@coforge.com"]',
+    manualAzureBudgets: [
+      {
+        accountId: 'sub-curated',
+        accountName: 'Curated Sub',
+        alertEmail: 'manual@coforge.com',
+        contactName: 'Manual Lead',
+        isActive: true,
+      },
+    ],
+    ownerDirectory: ownerDir,
+    fallbackEmails: ['backup@coforge.com'],
+  });
+  assert.equal(curatedRes.source, 'curated');
+  assert.equal(curatedRes.usedFallback, false);
+  assert.equal(curatedRes.contactName, 'Manual Lead');
+  assert.deepEqual(curatedRes.recipients, [
+    'manual@coforge.com',
+    'arm-contact@coforge.com',
+    'rg-tag@coforge.com',
+    'sub-tag@coforge.com',
+  ]);
+  assert.ok(!curatedRes.recipients.includes('rbac-human@coforge.com'), 'RBAC must NOT merge when curated emails exist');
+
+  // (b) Tier 4 RBAC fallback (with exclude filter and RG preference)
+  const rgRbacRes = resolveAzureAlertRecipients({
+    subscriptionId: 'sub-rbac',
+    subscriptionName: 'RBAC Only Sub',
+    resourceGroup: 'RG-Only',
+    ownerDirectory: ownerDir,
+    fallbackEmails: ['backup@coforge.com'],
+  });
+  assert.equal(rgRbacRes.source, 'rbac_rg_owner');
+  assert.equal(rgRbacRes.usedFallback, false);
+  assert.deepEqual(rgRbacRes.recipients, ['rg-group@coforge.com']);
+
+  const subRbacRes = resolveAzureAlertRecipients({
+    subscriptionId: 'sub-rbac',
+    subscriptionName: 'RBAC Only Sub',
+    ownerDirectory: ownerDir,
+    fallbackEmails: ['backup@coforge.com'],
+    rbacExcludeEmails: ['central-it@coforge.com'],
+  });
+  assert.equal(subRbacRes.source, 'rbac_sub_owner');
+  assert.equal(subRbacRes.usedFallback, false);
+  assert.deepEqual(subRbacRes.recipients, ['rbac-human@coforge.com']);
+
+  // (c) Tier 5 Backup fallback
+  const fallbackRes = resolveAzureAlertRecipients({
+    subscriptionId: 'sub-empty',
+    subscriptionName: 'Cross Tenant Sub',
+    ownerDirectory: ownerDir,
+    fallbackEmails: ['backup@coforge.com'],
+  });
+  assert.equal(fallbackRes.source, 'fallback');
+  assert.equal(fallbackRes.usedFallback, true);
+  assert.deepEqual(fallbackRes.recipients, ['backup@coforge.com']);
+
+  // (d) CC & Fallback env resolution
+  assert.deepEqual(resolveGlobalAlertCcEmails('finops-cc@coforge.com; alerts@coforge.com'), [
+    'finops-cc@coforge.com',
+    'alerts@coforge.com',
+  ]);
+  assert.deepEqual(resolveAzureFallbackEmails('ops-fallback@coforge.com'), ['ops-fallback@coforge.com']);
 
   console.log('✅ accountOwnershipService self-check passed!');
 }
