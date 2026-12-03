@@ -48,7 +48,7 @@ export function useAccountRequests() {
   const fetchRequests = useCallback(async () => {
     try {
       setLoading(true);
-      const res = await fetch("/api/requests");
+      const res = await fetch("/api/requests", { credentials: "include" });
       if (res.ok) {
         const json = await res.json();
         if (json.success && Array.isArray(json.data)) {
@@ -71,6 +71,7 @@ export function useAccountRequests() {
       const res = await fetch("/api/requests", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify(data),
       });
       if (res.ok) {
@@ -92,6 +93,7 @@ export function useAccountRequests() {
         const res = await fetch(`/api/requests/${encodeURIComponent(id)}/status`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
+          credentials: "include",
           body: JSON.stringify({
             status,
             adminNotes,

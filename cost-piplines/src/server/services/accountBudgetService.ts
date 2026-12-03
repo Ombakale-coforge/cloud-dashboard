@@ -13,7 +13,7 @@ import { convertAzureInrToUsd, getAzureUsdToInrRate } from '../../utils/azureCur
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../../..');
-const LOG_DIR = path.resolve(__dirname, '../../alerts/logs');
+const LOG_DIR = path.resolve(ROOT_DIR, 'logs', 'email-previews');
 const FALLBACK_JSON_PATH = path.resolve(ROOT_DIR, 'data', 'cloud_account_budgets.json');
 
 export type CloudProvider = 'aws' | 'azure' | 'gcp';
@@ -299,7 +299,7 @@ async function resolveAwsAccountsUsage(targetMonth?: string): Promise<CloudAccou
 
           const baseSpend = previousSpend > 0 ? previousSpend : currentSpend;
           const suggestedBudget = round2(baseSpend > 0 ? baseSpend * 1.05 : 100);
-          const ownerEmail = dir?.email || (cleanId ? `${cleanId.replace(/[^0-9]/g, '') || cleanId}@coforge.com` : null);
+          const ownerEmail = dir?.email ? normalizeEmailList(dir.email)[0] || null : null;
           const ownerName = dir?.ownerName || `${name} Team`;
 
           results.push({
@@ -375,7 +375,15 @@ async function resolveAwsAccountsUsage(targetMonth?: string): Promise<CloudAccou
 
 async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAccountUsageInfo[]> {
   let records: Array<{ month: string; subscription: string; cost: number }> = [];
-  let budgets: Array<{ subscriptionId: string; subscriptionName?: string | null; status: string }> = [];
+  let budgets: Array<{
+    subscriptionId: string;
+    subscriptionName?: string | null;
+    status: string;
+    amount?: any;
+    endDate?: Date | null;
+  }> = [];
+  const realSubIdByName = new Map<string, string>();
+  const existingUsageKeys = new Set<string>();
 
   if (prisma) {
     try {
@@ -387,15 +395,35 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
         latestRun = await prisma.azureReportRun.findFirst({ orderBy: { id: 'desc' } });
       }
       if (latestRun) {
-        const [subRecords, subBudgets] = await Promise.all([
+        const [subRecords, subBudgets, usageSubRows] = await Promise.all([
           prisma.azureReportBySubscription.findMany({
             where: { reportRunId: latestRun.id },
             orderBy: { cost: 'desc' },
           }),
           prisma.azureSubscriptionBudget.findMany(),
+          prisma.azureUsageRecord.findMany({
+            where: {
+              isDuplicateOfEarlierRow: false,
+              isSupersededByLaterRow: false,
+              OR: [{ ingestionRunId: null }, { ingestionRun: { status: 'success' } }],
+            },
+            select: { subscriptionId: true, subscriptionName: true },
+            distinct: ['subscriptionId', 'subscriptionName'],
+          }),
         ]);
         records = subRecords.map((r) => ({ month: r.month, subscription: r.subscription, cost: Number(r.cost) }));
         budgets = subBudgets;
+        for (const u of usageSubRows) {
+          if (!u.subscriptionId || u.subscriptionId === 'unknown') continue;
+          existingUsageKeys.add(u.subscriptionId.trim().toLowerCase());
+          if (u.subscriptionName) {
+            const nk = u.subscriptionName.trim().toLowerCase();
+            existingUsageKeys.add(nk);
+            if (!realSubIdByName.has(nk)) {
+              realSubIdByName.set(nk, u.subscriptionId);
+            }
+          }
+        }
       }
     } catch (err: any) {
       console.warn('[AccountBudgetService] Azure report DB query failed:', err.message);
@@ -424,16 +452,35 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
   const prevMonth = getPreviousMonth(effectiveMonth);
 
   const subNames = [...new Set(records.map((r) => r.subscription))];
-  const budgetMap = new Map(budgets.map((b) => [(b.subscriptionName || b.subscriptionId).toLowerCase(), b]));
-
-  for (const b of budgets) {
-    const bName = b.subscriptionName || b.subscriptionId;
-    if (bName && !subNames.some((n) => n.toLowerCase() === bName.toLowerCase())) {
-      subNames.push(bName);
-    }
+  for (const n of subNames) {
+    existingUsageKeys.add(n.trim().toLowerCase());
   }
 
-  const defaultGuid = '264a9a65-67ad-4a39-b124-c41d21aee101';
+  const budgetSubIdByName = new Map<string, string>();
+  const now = new Date();
+  for (const b of budgets) {
+    if (b.subscriptionName && b.subscriptionId) {
+      const nk = b.subscriptionName.trim().toLowerCase();
+      if (!budgetSubIdByName.has(nk)) budgetSubIdByName.set(nk, b.subscriptionId);
+    }
+    const isActive =
+      b.status === 'BUDGETED' &&
+      Number(b.amount || 0) > 0 &&
+      (!b.endDate || new Date(b.endDate) >= now);
+    if (!isActive) continue;
+
+    const nameKey = (b.subscriptionName || '').trim().toLowerCase();
+    const idKey = b.subscriptionId.trim().toLowerCase();
+    if ((nameKey && existingUsageKeys.has(nameKey)) || existingUsageKeys.has(idKey)) {
+      continue;
+    }
+    const bName = b.subscriptionName || b.subscriptionId;
+    if (bName) {
+      subNames.push(bName);
+      if (nameKey) existingUsageKeys.add(nameKey);
+      existingUsageKeys.add(idKey);
+    }
+  }
 
   const accounts: CloudAccountUsageInfo[] = subNames.map((name, idx) => {
     const currRec = records.find((r) => r.subscription === name && r.month === effectiveMonth);
@@ -443,12 +490,15 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
     const momChangePercent =
       previousSpend > 0 ? Number((((currentSpend - previousSpend) / previousSpend) * 100).toFixed(1)) : 0;
 
-    const matchedBudget = budgetMap.get(name.toLowerCase());
-    const subId = matchedBudget?.subscriptionId || (idx === 0 ? defaultGuid : `sub-${idx + 1}`);
+    const nameKey = name.trim().toLowerCase();
+    const subId =
+      realSubIdByName.get(nameKey) ||
+      budgetSubIdByName.get(nameKey) ||
+      (name.startsWith('/subscriptions/') ? name : `sub-${idx + 1}`);
 
     const baseSpend = previousSpend > 0 ? previousSpend : currentSpend;
     const suggestedBudget = round2(baseSpend > 0 ? baseSpend * 1.05 : 100);
-    const ownerEmail = `${name.toLowerCase().replace(/[^a-z0-9]/g, "") || "azure"}@coforge.com`;
+    const ownerEmail: string | null = null;
     const ownerName = `${name} Lead`;
 
     return {
@@ -565,7 +615,7 @@ async function resolveGcpAccountsUsage(targetMonth?: string): Promise<CloudAccou
 
           const baseSpend = previousSpend > 0 ? previousSpend : currentSpend;
           const suggestedBudget = round2(baseSpend > 0 ? baseSpend * 1.05 : 100);
-          const ownerEmail = `${projectId.replace(/[^a-z0-9]/g, "") || "gcp"}@coforge.com`;
+          const ownerEmail: string | null = null;
           const ownerName = `${name} Lead`;
 
           return {
@@ -618,7 +668,7 @@ async function resolveGcpAccountsUsage(targetMonth?: string): Promise<CloudAccou
       currentSpendUsd: round2(p.currentSpend),
       topCostDriver: services[0]?.service || 'Compute Engine',
       topServices: services,
-      ownerEmail: `${p.projectId.replace(/[^a-z0-9]/g, "") || "gcp"}@coforge.com`,
+      ownerEmail: null,
       ownerName: `${p.name} Team`,
       suggestedBudget,
     };
@@ -933,9 +983,13 @@ export async function deleteBudget(id: number): Promise<boolean> {
   return true;
 }
 
-export async function seedAllAccountBudgetsFromLastMonthSpend(marginPercent: number = 5): Promise<{
+export async function seedAllAccountBudgetsFromLastMonthSpend(
+  marginPercent: number = 5,
+  fallbackEmail?: string
+): Promise<{
   created: number;
   updated: number;
+  skippedNoEmail: number;
   total: number;
 }> {
   const accounts = await getCloudAccountsUsage('all');
@@ -946,8 +1000,10 @@ export async function seedAllAccountBudgetsFromLastMonthSpend(marginPercent: num
     existingMap.set(`${b.cloudProvider}:${b.accountName.toLowerCase()}`, b);
   });
 
+  const normalizedFallback = fallbackEmail ? normalizeEmailList(fallbackEmail) : [];
   let created = 0;
   let updated = 0;
+  let skippedNoEmail = 0;
 
   for (const acc of accounts) {
     const key = `${acc.cloudProvider}:${acc.accountId.toLowerCase()}`;
@@ -958,7 +1014,17 @@ export async function seedAllAccountBudgetsFromLastMonthSpend(marginPercent: num
     let calculatedBudget = Math.round(lastSpend * (1 + marginPercent / 100) * 100) / 100;
     if (calculatedBudget <= 0) calculatedBudget = 100;
 
-    const alertEmail = acc.ownerEmail || existing?.alertEmail || `${acc.accountId.replace(/[^a-zA-Z0-9]/g, '') || 'finops'}@company.com`;
+    const validEmails = normalizeEmailList(
+      acc.ownerEmail ||
+        (existing?.alertEmails?.length ? existing.alertEmails : existing?.alertEmail) ||
+        normalizedFallback
+    );
+    if (validEmails.length === 0) {
+      skippedNoEmail++;
+      continue;
+    }
+
+    const alertEmail = validEmails.join(', ');
     const contactName = acc.ownerName || existing?.contactName || `${acc.accountName} Team`;
 
     if (!existing) {
@@ -991,7 +1057,7 @@ export async function seedAllAccountBudgetsFromLastMonthSpend(marginPercent: num
   }
 
   usageCache.clear();
-  return { created, updated, total: accounts.length };
+  return { created, updated, skippedNoEmail, total: accounts.length };
 }
 
 export async function markThresholdNotified(
@@ -1247,13 +1313,23 @@ async function resolveAzureSubscriptionTopServices(
         by: ['service'],
         where: {
           usageMonth: evaluationMonth,
-          OR: [
-            { subscriptionId: accountId },
-            { subscriptionId: cleanSubId },
-            { subscriptionName: accountName },
-          ],
           isDuplicateOfEarlierRow: false,
           isSupersededByLaterRow: false,
+          AND: [
+            {
+              OR: [
+                { subscriptionId: accountId },
+                { subscriptionId: cleanSubId },
+                { subscriptionName: accountName },
+              ],
+            },
+            {
+              OR: [
+                { ingestionRunId: null },
+                { ingestionRun: { status: 'success' } },
+              ],
+            },
+          ],
         },
         _sum: { effectiveCost: true, billedCost: true },
       });
@@ -1932,6 +2008,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
   evaluatedCount: number;
   breachedCount: number;
   triggeredCount: number;
+  sentCount: number;
+  failedCount: number;
   results: Array<{
     budgetId: number;
     cloudProvider: CloudProvider;
@@ -1947,6 +2025,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
 
   let breachedCount = 0;
   let triggeredCount = 0;
+  let sentCount = 0;
+  let failedCount = 0;
   const results: Array<{
     budgetId: number;
     cloudProvider: CloudProvider;
@@ -1970,8 +2050,13 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
     ) {
       try {
         const emailResult = await sendAccountUsageEmail(item, 'threshold');
-        if (emailResult.sent && item.thresholdCrossed) {
-          await markThresholdNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
+        if (emailResult.sent) {
+          sentCount++;
+          if (item.thresholdCrossed) {
+            await markThresholdNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
+          }
+        } else {
+          failedCount++;
         }
         triggeredCount++;
         results.push({
@@ -1984,10 +2069,30 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
           emailResult,
         });
       } catch (err: any) {
+        const errMsg = err?.message || String(err);
         console.error(
           `[AccountBudgetService] Failed sending threshold email for ${item.cloudProvider}:${item.accountId}:`,
-          err.message
+          errMsg
         );
+        triggeredCount++;
+        failedCount++;
+        results.push({
+          budgetId: item.id,
+          cloudProvider: item.cloudProvider,
+          accountId: item.accountId,
+          accountName: item.accountName,
+          percentUsed: item.percentUsed,
+          thresholdCrossed: item.thresholdCrossed,
+          emailResult: {
+            sent: false,
+            previewed: false,
+            transport: 'preview',
+            recipients: normalizeEmailList(item.alertEmails?.length ? item.alertEmails : item.alertEmail),
+            subject: '',
+            previewPath: '',
+            error: errMsg,
+          },
+        });
       }
     }
   }
@@ -1996,6 +2101,8 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
     evaluatedCount: active.length,
     breachedCount,
     triggeredCount,
+    sentCount,
+    failedCount,
     results,
   };
 }

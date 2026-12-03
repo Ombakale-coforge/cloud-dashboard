@@ -3,13 +3,108 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../db.ts';
-import { ensureAlertTablesExist } from '../db-alert-tables.ts';
 import { categorizeAzureService } from './azure-categories.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const router = Router();
+let isBudgetSyncRunning = false;
+
+const ACTIVE_USAGE_WHERE = {
+  isDuplicateOfEarlierRow: false,
+  isSupersededByLaterRow: false,
+  OR: [{ ingestionRunId: null }, { ingestionRun: { status: 'success' } }],
+};
+
+function normKey(v?: string | null): string {
+  return (v || '').trim().toLowerCase();
+}
+
+function getLatestMonth(rows: Array<{ month: string }>): string {
+  const months = [...new Set(rows.map((r) => r.month).filter(Boolean))].sort();
+  return months[months.length - 1] || '';
+}
+
+export function normalizeMonthlyBudgetLimit(amount: number, timeGrain?: string | null): number {
+  const grain = (timeGrain || 'Monthly').trim().toLowerCase();
+  if (grain === 'annually' || grain === 'annual') return amount / 12;
+  if (grain === 'quarterly') return amount / 3;
+  return amount;
+}
+
+export function isActiveBudget(
+  b: { status: string; endDate?: Date | null; amount?: any },
+  now = new Date()
+): boolean {
+  return (
+    b.status === 'BUDGETED' &&
+    Number(b.amount || 0) > 0 &&
+    (!b.endDate || new Date(b.endDate) >= now)
+  );
+}
+
+// ponytail: azure_subscription_budgets has no scope/RG/tag filter metadata, so rolling up to the highest monthly-normalized active cap per subscription avoids multiplying whole-subscription spend across N sub-budgets until scope-level matching is added.
+export function rollUpActiveBudgetsBySubscription<
+  T extends {
+    subscriptionId: string;
+    subscriptionName?: string | null;
+    budgetName?: string | null;
+    amount?: any;
+    timeGrain?: string | null;
+    endDate?: Date | null;
+    status: string;
+    errorMessage?: string | null;
+  },
+>(budgets: T[], now = new Date()) {
+  const grouped = new Map<
+    string,
+    {
+      subscriptionId: string;
+      subscriptionName: string | null;
+      primaryBudgetName: string;
+      monthlyLimit: number;
+      budgetCount: number;
+      status: string;
+      errorMessage: string | null;
+    }
+  >();
+
+  for (const b of budgets) {
+    if (!isActiveBudget(b, now)) continue;
+    const monthlyLimit = normalizeMonthlyBudgetLimit(Number(b.amount || 0), b.timeGrain);
+    const key = normKey(b.subscriptionId);
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        subscriptionId: b.subscriptionId,
+        subscriptionName: b.subscriptionName ?? null,
+        primaryBudgetName: b.budgetName || 'Default Budget',
+        monthlyLimit,
+        budgetCount: 1,
+        status: b.status,
+        errorMessage: b.errorMessage ?? null,
+      });
+    } else {
+      existing.budgetCount += 1;
+      if (!existing.subscriptionName && b.subscriptionName) {
+        existing.subscriptionName = b.subscriptionName;
+      }
+      if (monthlyLimit > existing.monthlyLimit) {
+        existing.monthlyLimit = monthlyLimit;
+        existing.primaryBudgetName = b.budgetName || existing.primaryBudgetName;
+      }
+    }
+  }
+
+  return Array.from(grouped.values()).map((entry) => ({
+    ...entry,
+    budgetName:
+      entry.budgetCount > 1
+        ? `${entry.primaryBudgetName} (+${entry.budgetCount - 1} more)`
+        : entry.primaryBudgetName,
+  }));
+}
 
 async function getLatestAzureReportRun() {
   if (!prisma) return null;
@@ -63,326 +158,26 @@ router.get('/accounts', async (req: Request, res: Response) => {
   }
 });
 
-// 2. Alert evaluation dates
-router.get('/alerts/dates', async (req: Request, res: Response) => {
-  try {
-    if (prisma) {
-      await ensureAlertTablesExist(prisma);
-      const dateRecords = await prisma.azureCostAlert.findMany({
-        select: { evaluationDate: true },
-        distinct: ['evaluationDate'],
-        orderBy: { evaluationDate: 'desc' },
-      });
-      const dates: string[] = dateRecords.map((d: any) => d.evaluationDate);
-
-      // Check logs directory for precomputed files as supplementary dates
-      const logsDir = path.resolve(__dirname, '../../alerts/logs');
-      if (fs.existsSync(logsDir)) {
-        const files = fs.readdirSync(logsDir);
-        for (const f of files) {
-          const match = f.match(/alert-(?:report|preview)-(\d{4}-\d{2}-\d{2})\.(?:json|html)/);
-          if (match && !dates.includes(match[1])) {
-            dates.push(match[1]);
-          }
-        }
-      }
-      return res.json(dates.sort().reverse());
-    }
-    res.json([]);
-  } catch (err: any) {
-    console.error('Error fetching alert dates:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
+// 7b. Trigger live Azure Budgets synchronization
+router.post('/budgets/sync', async (_req: Request, res: Response) => {
+  if (isBudgetSyncRunning) {
+    return res.status(409).json({
+      ok: false,
+      error: 'SYNC_IN_PROGRESS',
+      message: 'Azure budget synchronization is already running.',
+    });
   }
-});
 
-// 3. Alerts for a specific evaluation date
-router.get('/alerts', async (req: Request, res: Response) => {
+  isBudgetSyncRunning = true;
   try {
-    if (!prisma) {
-      return res.status(503).json({ error: 'DATABASE_NOT_CONFIGURED' });
-    }
-    await ensureAlertTablesExist(prisma);
-    let date = req.query.date as string | undefined;
-
-    if (!date) {
-      const latestAlert = await prisma.azureCostAlert.findFirst({
-        orderBy: { evaluationDate: 'desc' },
-        select: { evaluationDate: true },
-      });
-      date = latestAlert?.evaluationDate;
-    }
-
-    if (!date) {
-      const logsDir = path.resolve(__dirname, '../../alerts/logs');
-      if (fs.existsSync(logsDir)) {
-        const files = fs.readdirSync(logsDir).filter(f => f.startsWith('alert-report-') && f.endsWith('.json'));
-        if (files.length > 0) {
-          files.sort().reverse();
-          const match = files[0].match(/alert-report-(\d{4}-\d{2}-\d{2})\.json/);
-          if (match) date = match[1];
-        }
-      }
-    }
-
-    if (!date) {
-      return res.json({
-        evaluationDate: '',
-        summary: { total: 0, critical: 0, high: 0, warning: 0, info: 0 },
-        alerts: [],
-      });
-    }
-
-    const dbAlerts = await prisma.azureCostAlert.findMany({
-      where: { evaluationDate: date },
-      orderBy: [{ severity: 'desc' }, { absoluteIncrease: 'desc' }],
-    });
-
-    if (dbAlerts && dbAlerts.length > 0) {
-      const formattedAlerts = dbAlerts.map((a: any) => ({
-        id: a.id,
-        alertType: a.alertType,
-        severity: a.severity,
-        evaluationDate: a.evaluationDate,
-        billingCurrency: a.billingCurrency,
-        currentCost: Number(a.currentCost),
-        baselineCost: a.baselineCost !== null ? Number(a.baselineCost) : undefined,
-        absoluteIncrease: Number(a.absoluteIncrease),
-        percentIncrease: a.percentIncrease !== null ? Number(a.percentIncrease) : undefined,
-        subscriptionId: a.subscriptionId,
-        subscriptionName: a.subscriptionName,
-        resourceId: a.resourceId,
-        resourceName: a.resourceName,
-        resourceGroup: a.resourceGroup,
-        service: a.service,
-        firstSeenDate: a.firstSeenDate,
-        currentQuantity: a.currentQuantity !== null ? Number(a.currentQuantity) : undefined,
-        baselineQuantity: a.baselineQuantity !== null ? Number(a.baselineQuantity) : undefined,
-        meterId: a.meterId,
-        meterName: a.meterName,
-        meterCategory: a.meterCategory,
-        meterSubCategory: a.meterSubCategory,
-        unitOfMeasure: a.unitOfMeasure,
-        likelyDrivenBy: a.driverAnnotationJson ? JSON.parse(a.driverAnnotationJson) : undefined,
-      }));
-
-      const summary = {
-        total: formattedAlerts.length,
-        critical: formattedAlerts.filter((a: any) => a.severity === 'CRITICAL').length,
-        high: formattedAlerts.filter((a: any) => a.severity === 'HIGH').length,
-        warning: formattedAlerts.filter((a: any) => a.severity === 'WARNING').length,
-        info: formattedAlerts.filter((a: any) => a.severity === 'INFO').length,
-        subscriptionCostSpikes: formattedAlerts.filter((a: any) => a.alertType === 'SUBSCRIPTION_COST_SPIKE').length,
-        serviceCostSpikes: formattedAlerts.filter((a: any) => a.alertType === 'SERVICE_COST_SPIKE').length,
-        resourceCostSpikes: formattedAlerts.filter((a: any) => a.alertType === 'RESOURCE_COST_SPIKE').length,
-        newExpensiveResources: formattedAlerts.filter((a: any) => a.alertType === 'NEW_EXPENSIVE_RESOURCE').length,
-        quantitySpikes: formattedAlerts.filter((a: any) => a.alertType === 'QUANTITY_SPIKE').length,
-      };
-
-      return res.json({
-        evaluationDate: date,
-        summary,
-        alerts: formattedAlerts,
-      });
-    }
-
-    // Fallback to JSON report in logs if exists
-    const reportPath = path.resolve(__dirname, `../../alerts/logs/alert-report-${date}.json`);
-    if (fs.existsSync(reportPath)) {
-      const data = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-      return res.json(data);
-    }
-
-    res.json({
-      evaluationDate: date,
-      summary: { total: 0, critical: 0, high: 0, warning: 0, info: 0 },
-      alerts: [],
-    });
+    const { syncAzureBudgets } = await import('../../fetch_data/sync-azure-budgets.ts');
+    const result = await syncAzureBudgets();
+    return res.json({ ok: true, ...result });
   } catch (err: any) {
-    console.error('Error fetching alerts:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
-  }
-});
-
-// 4. Meters catalogue for selection
-router.get('/meters', async (req: Request, res: Response) => {
-  try {
-    if (!prisma) {
-      return res.status(503).json({ error: 'DATABASE_NOT_CONFIGURED' });
-    }
-    const latestRun = await getLatestAzureReportRun();
-    let meters: Array<{ meter: string; category: string; service: string }> = [];
-
-    if (latestRun) {
-      const topMeters = await prisma.azureReportTopMeters.findMany({
-        where: { reportRunId: latestRun.id },
-        distinct: ['meter'],
-        select: { meter: true, category: true, service: true },
-        orderBy: { cost: 'desc' },
-      });
-      meters = topMeters;
-    }
-
-    if (meters.length === 0) {
-      const fromUsage = await prisma.azureUsageRecord.findMany({
-        distinct: ['meterName'],
-        select: { meterName: true, meterCategory: true, service: true },
-        take: 100,
-      });
-      meters = fromUsage.map((m: any) => ({
-        meter: m.meterName || '',
-        category: m.meterCategory || '',
-        service: m.service || '',
-      })).filter((m: any) => Boolean(m.meter));
-    }
-
-    res.json(meters);
-  } catch (err: any) {
-    console.error('Error fetching meters:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
-  }
-});
-
-// 5. Meter budgets list with current month usage & status
-router.get('/meter-budgets', async (req: Request, res: Response) => {
-  try {
-    if (!prisma) {
-      return res.status(503).json({ error: 'DATABASE_NOT_CONFIGURED' });
-    }
-    await ensureAlertTablesExist(prisma);
-    const budgets = await prisma.azureMeterBudget.findMany({
-      orderBy: { createdAt: 'desc' },
-    });
-
-    // Detect latest month with data
-    const latestRecord = await prisma.azureUsageRecord.findFirst({
-      orderBy: { usageDate: 'desc' },
-      select: { usageDate: true },
-    });
-    const currentMonth = latestRecord
-      ? latestRecord.usageDate.toISOString().slice(0, 7)
-      : new Date().toISOString().slice(0, 7);
-
-    const enriched = await Promise.all(
-      budgets.map(async (b: any) => {
-        let currentSpend = 0;
-        try {
-          const sumResult = await prisma.azureUsageRecord.aggregate({
-            where: {
-              meterName: b.meterName,
-              isDuplicateOfEarlierRow: false,
-              isSupersededByLaterRow: false,
-              usageDate: {
-                gte: new Date(`${currentMonth}-01T00:00:00Z`),
-              },
-            },
-            _sum: { billedCost: true },
-          });
-          currentSpend = Number(sumResult._sum.billedCost || 0);
-
-          if (currentSpend === 0) {
-            const reportMeter = await prisma.azureReportTopMeters.findFirst({
-              where: { meter: b.meterName, month: currentMonth },
-            });
-            if (reportMeter) {
-              currentSpend = Number(reportMeter.cost);
-            }
-          }
-        } catch {
-          // fallback gracefully
-        }
-
-        const limit = Number(b.monthlyBudget) || 1;
-        const percentUsed = (currentSpend / limit) * 100;
-        let status = 'NORMAL';
-        if (percentUsed >= 100) status = percentUsed > 100 ? 'OVER_BUDGET' : 'AT_100';
-        else if (percentUsed >= 75) status = 'NEAR_75';
-        else if (percentUsed >= 50) status = 'NEAR_50';
-
-        return {
-          id: b.id,
-          meterName: b.meterName,
-          meterCategory: b.meterCategory,
-          service: b.service,
-          monthlyBudget: Number(b.monthlyBudget),
-          billingCurrency: b.billingCurrency,
-          alertEmail: b.alertEmail,
-          isActive: b.isActive,
-          currentMonthSpend: Math.round(currentSpend * 100) / 100,
-          percentUsed: Math.round(percentUsed * 10) / 10,
-          status,
-          evaluationMonth: currentMonth,
-          lastNotifiedThreshold: b.lastNotifiedThreshold,
-          lastNotifiedDate: b.lastNotifiedDate,
-          createdAt: b.createdAt.toISOString(),
-          updatedAt: b.updatedAt.toISOString(),
-        };
-      })
-    );
-
-    res.json(enriched);
-  } catch (err: any) {
-    console.error('Error fetching meter budgets:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
-  }
-});
-
-// 6. Create or update a meter budget
-router.post('/meter-budgets', async (req: Request, res: Response) => {
-  try {
-    if (!prisma) {
-      return res.status(503).json({ error: 'DATABASE_NOT_CONFIGURED' });
-    }
-    await ensureAlertTablesExist(prisma);
-    const { meterName, monthlyBudget, alertEmail, meterCategory, service } = req.body;
-
-    if (!meterName || typeof meterName !== 'string' || !meterName.trim()) {
-      return res.status(400).json({ error: 'INVALID_METER', message: 'Meter name is required.' });
-    }
-    const budgetNum = Number(monthlyBudget);
-    if (!Number.isFinite(budgetNum) || budgetNum <= 0) {
-      return res.status(400).json({ error: 'INVALID_BUDGET', message: 'Monthly budget must be a positive number.' });
-    }
-    if (!alertEmail || typeof alertEmail !== 'string' || !alertEmail.includes('@')) {
-      return res.status(400).json({ error: 'INVALID_EMAIL', message: 'A valid alert email is required.' });
-    }
-
-    const created = await prisma.azureMeterBudget.create({
-      data: {
-        meterName: meterName.trim(),
-        meterCategory: meterCategory ? String(meterCategory).trim() : null,
-        service: service ? String(service).trim() : null,
-        monthlyBudget: budgetNum.toFixed(2),
-        billingCurrency: 'INR',
-        alertEmail: alertEmail.trim().toLowerCase(),
-        isActive: true,
-      },
-    });
-
-    res.status(201).json({ success: true, budget: created });
-  } catch (err: any) {
-    console.error('Error creating meter budget:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
-  }
-});
-
-// 7. Delete a meter budget
-router.delete('/meter-budgets/:id', async (req: Request, res: Response) => {
-  try {
-    if (!prisma) {
-      return res.status(503).json({ error: 'DATABASE_NOT_CONFIGURED' });
-    }
-    await ensureAlertTablesExist(prisma);
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id)) {
-      return res.status(400).json({ error: 'INVALID_ID' });
-    }
-    await prisma.azureMeterBudget.delete({
-      where: { id },
-    });
-    res.json({ success: true });
-  } catch (err: any) {
-    console.error('Error deleting meter budget:', err.message);
-    res.status(500).json({ error: 'DB_ERROR', message: err.message });
+    console.error('Error syncing Azure budgets:', err);
+    return res.status(500).json({ ok: false, error: 'SYNC_FAILED', message: err.message });
+  } finally {
+    isBudgetSyncRunning = false;
   }
 });
 
@@ -564,8 +359,8 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
         });
         const mapped = records.map((r) => ({
           Month: r.month,
-          ResourceLocation: r.resourceLocation,
-          Region: r.resourceLocation,
+          ResourceLocation: r.region,
+          Region: r.region,
           Cost: Number(r.cost),
         }));
         return res.json(mapped);
@@ -590,11 +385,10 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           orderBy: { rank: 'asc' },
         });
         const mapped = records.map((r) => ({
-          Month: r.month,
           Service: r.service,
-          Cost: Number(r.cost),
-          'Share %': Number(r.sharePct),
-          'Cumulative %': Number(r.cumulativePct),
+          Cost: Number(r.totalCost),
+          'Share %': Number(r.percentOfTotal),
+          'Cumulative %': Number(r.cumulativePercent),
           Rank: r.rank,
         }));
         return res.json(mapped);
@@ -603,17 +397,15 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       case 'anomaly_flags': {
         const records = await prisma.azureReportAnomalyFlags.findMany({
           where: { reportRunId },
-          orderBy: { date: 'desc' },
+          orderBy: { month: 'desc' },
         });
         const mapped = records.map((r) => ({
-          Date: r.date.toISOString().slice(0, 10),
-          Service: r.service,
-          Cost: Number(r.cost),
-          'Mean (30d)': Number(r.meanCost),
-          'StdDev (30d)': Number(r.stdDev),
-          'Anomaly Score': Number(r.anomalyScore),
-          Severity: r.severity,
-          Direction: r.direction,
+          Month: r.month,
+          'Total Cost': Number(r.totalCost),
+          'Rolling Avg': r.rollingAvg !== null ? Number(r.rollingAvg) : null,
+          'Difference %': r.differencePercent !== null ? Number(r.differencePercent) : null,
+          'Threshold %': Number(r.thresholdPercent),
+          'Is Anomaly': r.isAnomaly,
         }));
         return res.json(mapped);
       }
@@ -621,12 +413,12 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       case 'new_services_by_month': {
         const records = await prisma.azureReportNewServicesByMonth.findMany({
           where: { reportRunId },
-          orderBy: { firstSeenMonth: 'desc' },
+          orderBy: { month: 'desc' },
         });
         const mapped = records.map((r) => ({
-          Service: r.service,
-          'First Seen Month': r.firstSeenMonth,
-          'Initial Month Cost': Number(r.initialMonthCost),
+          Month: r.month,
+          Service: r.newService,
+          'New Service': r.newService,
         }));
         return res.json(mapped);
       }
@@ -634,13 +426,11 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       case 'forecast_next_month': {
         const records = await prisma.azureReportForecastNextMonth.findMany({
           where: { reportRunId },
-          orderBy: { month: 'asc' },
+          orderBy: { id: 'asc' },
         });
         const mapped = records.map((r) => ({
-          Month: r.month,
-          'Actual Cost': r.actualCost !== null ? Number(r.actualCost) : '',
-          'Forecasted Cost': r.forecastedCost !== null ? Number(r.forecastedCost) : '',
           Method: r.method,
+          'Forecasted Cost': Number(r.forecastedTotalCost),
         }));
         return res.json(mapped);
       }
@@ -648,16 +438,13 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       case 'volatility': {
         const records = await prisma.azureReportVolatility.findMany({
           where: { reportRunId },
-          orderBy: { coefficientOfVariation: 'desc' },
+          orderBy: { coefficientOfVariationPercent: 'desc' },
         });
         const mapped = records.map((r) => ({
           Service: r.service,
-          'Mean Cost': Number(r.meanCost),
+          'Mean Cost': Number(r.mean),
           'Std Dev': Number(r.stdDev),
-          'Coeff of Variation': Number(r.coefficientOfVariation),
-          'Min Cost': Number(r.minCost),
-          'Max Cost': Number(r.maxCost),
-          Volatility: r.volatility,
+          'Coeff of Variation %': Number(r.coefficientOfVariationPercent),
         }));
         return res.json(mapped);
       }
@@ -690,18 +477,55 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
           orderBy: { cost: 'desc' },
         });
 
-        const distinctSubs = [...new Set(activeSubRecords.map((s) => s.subscription))];
-        const latestMonth = activeSubRecords[0]?.month || targetMonth || '';
-        const currentMonthSpend = activeSubRecords
-          .filter((s) => !targetMonth || s.month === targetMonth)
-          .reduce((sum, s) => sum + Number(s.cost), 0);
+        const effectiveMonth = targetMonth || getLatestMonth(activeSubRecords);
+        const monthSubRecords = activeSubRecords.filter(
+          (s) => !effectiveMonth || s.month === effectiveMonth
+        );
+        const distinctMonthSubs = [
+          ...new Set(
+            (monthSubRecords.length > 0 ? monthSubRecords : activeSubRecords).map(
+              (s) => s.subscription
+            )
+          ),
+        ];
+        const currentMonthSpend = monthSubRecords.reduce(
+          (sum, s) => sum + Number(s.cost),
+          0
+        );
 
         const budgets = await prisma.azureSubscriptionBudget.findMany();
-        const budgetedList = budgets.filter((b) => b.status === 'BUDGETED');
-        const unbudgetedList = budgets.filter((b) => b.status === 'UNBUDGETED');
-        const permDeniedList = budgets.filter((b) => b.status === 'PERMISSION_DENIED' || b.status === 'ERROR');
+        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets);
 
-        const totalBudgetAmount = budgetedList.reduce((sum, b) => sum + Number(b.amount || 0), 0);
+        const budgetedSubIdSet = new Set(rolledUpBudgets.map((b) => normKey(b.subscriptionId)));
+        const budgetedKeySet = new Set<string>();
+        for (const b of rolledUpBudgets) {
+          if (b.subscriptionId) budgetedKeySet.add(normKey(b.subscriptionId));
+          if (b.subscriptionName) budgetedKeySet.add(normKey(b.subscriptionName));
+        }
+
+        const permDeniedKeySet = new Set<string>();
+        for (const b of budgets) {
+          if (b.status !== 'PERMISSION_DENIED' && b.status !== 'ERROR') continue;
+          const subIdKey = normKey(b.subscriptionId);
+          if (budgetedSubIdSet.has(subIdKey)) continue;
+          if (b.subscriptionId) permDeniedKeySet.add(subIdKey);
+          if (b.subscriptionName) permDeniedKeySet.add(normKey(b.subscriptionName));
+        }
+
+        let budgetedInMonth = 0;
+        let permDeniedInMonth = 0;
+        let unbudgetedInMonth = 0;
+        for (const sub of distinctMonthSubs) {
+          const k = normKey(sub);
+          if (budgetedKeySet.has(k)) budgetedInMonth++;
+          else if (permDeniedKeySet.has(k)) permDeniedInMonth++;
+          else unbudgetedInMonth++;
+        }
+
+        const totalBudgetAmount = rolledUpBudgets.reduce(
+          (sum, b) => sum + b.monthlyLimit,
+          0
+        );
 
         return res.json({
           rootAccount: {
@@ -709,11 +533,11 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             name: 'Azure Subscriptions (Consolidated)',
             accountId: 'azure-root',
           },
-          selectedMonth: latestMonth,
-          totalAccounts: distinctSubs.length || budgets.length || 1,
-          budgetedAccounts: budgetedList.length,
-          unbudgetedAccounts: unbudgetedList.length + Math.max(0, distinctSubs.length - budgets.length),
-          permissionDeniedAccounts: permDeniedList.length,
+          selectedMonth: effectiveMonth,
+          totalAccounts: distinctMonthSubs.length,
+          budgetedAccounts: budgetedInMonth,
+          unbudgetedAccounts: unbudgetedInMonth,
+          permissionDeniedAccounts: permDeniedInMonth,
           totalBudgetedSpend: Math.round(totalBudgetAmount * 100) / 100,
           activeSpend: Math.round(currentMonthSpend * 100) / 100,
           currency: 'INR',
@@ -721,31 +545,38 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'budgets_overview': {
-        const budgets = await prisma.azureSubscriptionBudget.findMany({
-          where: { status: 'BUDGETED' },
-          orderBy: { amount: 'desc' },
-        });
+        const [budgets, allSubRecords] = await Promise.all([
+          prisma.azureSubscriptionBudget.findMany({
+            where: { status: 'BUDGETED' },
+            orderBy: { amount: 'desc' },
+          }),
+          prisma.azureReportBySubscription.findMany({
+            where: { reportRunId },
+          }),
+        ]);
 
-        const activeSubRecords = await prisma.azureReportBySubscription.findMany({
-          where: { reportRunId, ...(targetMonth ? { month: targetMonth } : {}) },
-        });
-
+        const effectiveMonth = targetMonth || getLatestMonth(allSubRecords);
         const spendMap = new Map<string, number>();
-        for (const s of activeSubRecords) {
-          spendMap.set(s.subscription, (spendMap.get(s.subscription) || 0) + Number(s.cost));
+        for (const s of allSubRecords) {
+          if (effectiveMonth && s.month !== effectiveMonth) continue;
+          const k = normKey(s.subscription);
+          spendMap.set(k, (spendMap.get(k) || 0) + Number(s.cost));
         }
 
-        const mapped = budgets.map((b) => {
-          const actualSpend = spendMap.get(b.subscriptionId) || spendMap.get(b.subscriptionName || '') || 0;
-          const limit = Number(b.amount || 0);
+        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets).sort(
+          (a, b) => b.monthlyLimit - a.monthlyLimit
+        );
+
+        const mapped = rolledUpBudgets.map((b) => {
+          const actualSpend =
+            spendMap.get(normKey(b.subscriptionId)) ??
+            spendMap.get(normKey(b.subscriptionName)) ??
+            0;
+          const limit = b.monthlyLimit;
           const percentUsed = limit > 0 ? Math.round((actualSpend / limit) * 1000) / 10 : 0;
 
           let status = 'On Track';
-          if (b.status === 'PERMISSION_DENIED' || b.status === 'ERROR') {
-            status = 'Permission Denied';
-          } else if (b.status === 'UNBUDGETED') {
-            status = 'Unbudgeted';
-          } else if (percentUsed > 100) {
+          if (percentUsed > 100) {
             status = 'Exceeded';
           } else if (percentUsed >= 80) {
             status = 'Warning';
@@ -755,7 +586,7 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             'Linked Account': b.subscriptionName || b.subscriptionId,
             'Account ID': b.subscriptionId,
             'Budget Name': b.budgetName || 'Default Budget',
-            'Budget Limit': limit,
+            'Budget Limit': Math.round(limit * 100) / 100,
             'Actual Spend': Math.round(actualSpend * 100) / 100,
             '% Utilized': percentUsed,
             Status: status,
@@ -767,29 +598,53 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'unbudgeted_accounts': {
-        const budgets = await prisma.azureSubscriptionBudget.findMany();
-        const budgetedSubIds = new Set(budgets.filter((b) => b.status === 'BUDGETED').map((b) => b.subscriptionId));
-        const permDeniedMap = new Map(
-          budgets
-            .filter((b) => b.status === 'PERMISSION_DENIED' || b.status === 'ERROR')
-            .map((b) => [b.subscriptionId, b.errorMessage || ''])
+        const [budgets, allSubRecords] = await Promise.all([
+          prisma.azureSubscriptionBudget.findMany(),
+          prisma.azureReportBySubscription.findMany({
+            where: { reportRunId },
+            orderBy: { cost: 'desc' },
+          }),
+        ]);
+
+        const effectiveMonth = targetMonth || getLatestMonth(allSubRecords);
+        const activeSubRecords = allSubRecords.filter(
+          (s) => !effectiveMonth || s.month === effectiveMonth
         );
 
-        const activeSubRecords = await prisma.azureReportBySubscription.findMany({
-          where: { reportRunId, ...(targetMonth ? { month: targetMonth } : {}) },
-          orderBy: { cost: 'desc' },
-        });
+        const rolledUpBudgets = rollUpActiveBudgetsBySubscription(budgets);
+        const budgetedKeys = new Set<string>();
+        for (const b of rolledUpBudgets) {
+          if (b.subscriptionId) budgetedKeys.add(normKey(b.subscriptionId));
+          if (b.subscriptionName) budgetedKeys.add(normKey(b.subscriptionName));
+        }
+
+        const permDeniedMap = new Map<string, string>();
+        const subIdByName = new Map<string, string>();
+        for (const b of budgets) {
+          if (b.subscriptionName && b.subscriptionId && !subIdByName.has(normKey(b.subscriptionName))) {
+            subIdByName.set(normKey(b.subscriptionName), b.subscriptionId);
+          }
+          if (b.status !== 'PERMISSION_DENIED' && b.status !== 'ERROR') continue;
+          const subIdKey = normKey(b.subscriptionId);
+          const subNameKey = normKey(b.subscriptionName);
+          if (budgetedKeys.has(subIdKey) || (subNameKey && budgetedKeys.has(subNameKey))) continue;
+          const errMsg = b.errorMessage || '';
+          if (subIdKey) permDeniedMap.set(subIdKey, errMsg);
+          if (subNameKey) permDeniedMap.set(subNameKey, errMsg);
+        }
 
         const mapped = activeSubRecords
-          .filter((s) => !budgetedSubIds.has(s.subscription))
+          .filter((s) => !budgetedKeys.has(normKey(s.subscription)))
           .map((s) => {
-            const isPermDenied = permDeniedMap.has(s.subscription);
+            const k = normKey(s.subscription);
+            const isPermDenied = permDeniedMap.has(k);
             return {
               'Linked Account': s.subscription,
-              'Account ID': s.subscription,
+              'Account ID': subIdByName.get(k) || s.subscription,
               Cost: Math.round(Number(s.cost) * 100) / 100,
               Status: isPermDenied ? 'Permission Denied' : 'Unbudgeted',
-              'Error Message': permDeniedMap.get(s.subscription) || 'No active Azure budget defined for this subscription.',
+              'Error Message':
+                permDeniedMap.get(k) || 'No active Azure budget defined for this subscription.',
             };
           });
 
@@ -822,8 +677,13 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
     }
 
     let records: Array<{ month: string; subscription: string; cost: number }> = [];
-    let budgets: Array<{ subscriptionId: string; subscriptionName?: string | null; status: string; amount?: any }> = [];
-    let topMeters: Array<{ service: string; cost: number }> = [];
+    let budgets: Array<{
+      subscriptionId: string;
+      subscriptionName?: string | null;
+      status: string;
+      amount?: any;
+      endDate?: Date | null;
+    }> = [];
 
     const latestRun = await getLatestAzureReportRun();
     if (latestRun && prisma) {
@@ -834,10 +694,6 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
         });
         records = subRecords.map((r) => ({ month: r.month, subscription: r.subscription, cost: Number(r.cost) }));
         budgets = await prisma.azureSubscriptionBudget.findMany();
-        const meterRecords = await prisma.azureReportTopMeters.findMany({
-          where: { reportRunId: latestRun.id },
-        });
-        topMeters = meterRecords.map((m) => ({ service: m.service, cost: Number(m.cost) }));
       } catch (dbErr) {
         console.warn('Fallback from DB in Azure /linked-accounts:', dbErr);
       }
@@ -875,20 +731,78 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
 
     // Distinct subscriptions
     const subNames = [...new Set(records.map((r) => r.subscription))];
-    const budgetMap = new Map(budgets.map((b) => [b.subscriptionName || b.subscriptionId, b]));
-
-    // Include any registered budgeted subscriptions if not present in usage records
+    const budgetedSubKeys = new Set<string>();
+    const budgetSubIdMap = new Map<string, string>();
     for (const b of budgets) {
-      const bName = b.subscriptionName || b.subscriptionId;
-      if (bName && !subNames.includes(bName)) {
-        subNames.push(bName);
+      if (b.subscriptionName && b.subscriptionId && !budgetSubIdMap.has(normKey(b.subscriptionName))) {
+        budgetSubIdMap.set(normKey(b.subscriptionName), b.subscriptionId);
+      }
+      if (isActiveBudget(b)) {
+        if (b.subscriptionId) budgetedSubKeys.add(normKey(b.subscriptionId));
+        if (b.subscriptionName) budgetedSubKeys.add(normKey(b.subscriptionName));
       }
     }
 
-    const defaultGuid = '264a9a65-67ad-4a39-b124-c41d21aee101';
-    const topService = topMeters[0]?.service || 'Microsoft.RecoveryServices';
+    const subTopDriverMax = new Map<string, { service: string; cost: number }>();
+    const subRealIdMap = new Map<string, string>();
+    if (prisma) {
+      try {
+        const groupedDrivers = await prisma.azureUsageRecord.groupBy({
+          by: ['subscriptionId', 'subscriptionName', 'service'],
+          where: {
+            usageMonth: effectiveMonth,
+            ...ACTIVE_USAGE_WHERE,
+          },
+          _sum: { effectiveCost: true },
+        });
 
-    const accounts = subNames.map((name, idx) => {
+        for (const g of groupedDrivers) {
+          const svcCost = Number(g._sum.effectiveCost || 0);
+          const realId = g.subscriptionId && g.subscriptionId !== 'unknown' ? g.subscriptionId : '';
+          const nameKey = normKey(g.subscriptionName);
+          const idKey = normKey(realId);
+
+          if (realId && nameKey && !subRealIdMap.has(nameKey)) {
+            subRealIdMap.set(nameKey, realId);
+          }
+
+          for (const key of [nameKey, idKey]) {
+            if (!key) continue;
+            const prevBest = subTopDriverMax.get(key);
+            if (!prevBest || svcCost > prevBest.cost) {
+              subTopDriverMax.set(key, { service: g.service || 'Azure Services', cost: svcCost });
+            }
+          }
+        }
+      } catch (driverErr) {
+        console.warn('Fallback top cost driver lookup in Azure /linked-accounts:', driverErr);
+      }
+    }
+
+    // Include any registered active budgeted subscriptions not already represented in usage records
+    const existingSubKeys = new Set<string>();
+    for (const n of subNames) {
+      const k = normKey(n);
+      if (k) existingSubKeys.add(k);
+      const mappedId = subRealIdMap.get(k);
+      if (mappedId) existingSubKeys.add(normKey(mappedId));
+    }
+    for (const b of budgets) {
+      if (!isActiveBudget(b)) continue;
+      const nameKey = normKey(b.subscriptionName);
+      const idKey = normKey(b.subscriptionId);
+      if ((nameKey && existingSubKeys.has(nameKey)) || (idKey && existingSubKeys.has(idKey))) {
+        continue;
+      }
+      const bName = b.subscriptionName || b.subscriptionId;
+      if (bName) {
+        subNames.push(bName);
+        if (nameKey) existingSubKeys.add(nameKey);
+        if (idKey) existingSubKeys.add(idKey);
+      }
+    }
+
+    const rawAccounts = subNames.map((name, idx) => {
       const currRec = records.find((r) => r.subscription === name && r.month === effectiveMonth);
       const prevRec = records.find((r) => r.subscription === name && r.month === prevMonthStr);
       const currentSpend = currRec ? currRec.cost : 0;
@@ -896,10 +810,17 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       const diff = currentSpend - previousSpend;
       const momChangePercent = previousSpend > 0 ? Number(((diff / previousSpend) * 100).toFixed(1)) : 0;
 
-      const b = budgetMap.get(name);
-      const hasBudget = b ? b.status === 'BUDGETED' : false;
+      const key = normKey(name);
+      const hasBudget = budgetedSubKeys.has(key);
       const budgetStatus: 'Budgeted' | 'Unbudgeted' = hasBudget ? 'Budgeted' : 'Unbudgeted';
-      const subId = b?.subscriptionId || (idx === 0 ? defaultGuid : `sub-${idx + 1}`);
+      const subId =
+        subRealIdMap.get(key) ||
+        budgetSubIdMap.get(key) ||
+        (name.startsWith('/subscriptions/') ? name : `sub-${idx + 1}`);
+      const topCostDriver =
+        subTopDriverMax.get(key)?.service ||
+        subTopDriverMax.get(normKey(subId))?.service ||
+        (currentSpend > 0 ? 'Azure Services' : 'None recorded');
 
       return {
         linkedAccountId: subId,
@@ -911,10 +832,39 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
         momChangePercent,
         hasBudget,
         budgetStatus,
-        topCostDriver: topService,
+        topCostDriver,
       };
     });
 
+    // Merge split rows that belong to the same real /subscriptions/<guid> (e.g. null SubAccountName in one month vs named in another)
+    const mergedById = new Map<string, typeof rawAccounts[number]>();
+    for (const acc of rawAccounts) {
+      const mergeKey = acc.linkedAccountId.startsWith('/subscriptions/')
+        ? normKey(acc.linkedAccountId)
+        : `name:${normKey(acc.accountName)}`;
+      const existing = mergedById.get(mergeKey);
+      if (!existing) {
+        mergedById.set(mergeKey, acc);
+      } else {
+        existing.currentSpend = Number((existing.currentSpend + acc.currentSpend).toFixed(2));
+        existing.previousSpend = Number((existing.previousSpend + acc.previousSpend).toFixed(2));
+        const diff = existing.currentSpend - existing.previousSpend;
+        existing.momChangePercent =
+          existing.previousSpend > 0 ? Number(((diff / existing.previousSpend) * 100).toFixed(1)) : 0;
+        if (existing.accountName.startsWith('/subscriptions/') && !acc.accountName.startsWith('/subscriptions/')) {
+          existing.accountName = acc.accountName;
+        }
+        if (acc.hasBudget) {
+          existing.hasBudget = true;
+          existing.budgetStatus = 'Budgeted';
+        }
+        if (existing.topCostDriver === 'None recorded' && acc.topCostDriver !== 'None recorded') {
+          existing.topCostDriver = acc.topCostDriver;
+        }
+      }
+    }
+
+    const accounts = Array.from(mergedById.values());
     accounts.sort((a, b) => b.currentSpend - a.currentSpend);
 
     return res.json({
@@ -948,7 +898,13 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
     const queryName = req.query.name ? String(req.query.name).trim() : '';
 
     let records: Array<{ month: string; subscription: string; cost: number }> = [];
-    let budgets: Array<{ subscriptionId: string; subscriptionName?: string | null; status: string; amount?: any }> = [];
+    let budgets: Array<{
+      subscriptionId: string;
+      subscriptionName?: string | null;
+      status: string;
+      amount?: any;
+      endDate?: Date | null;
+    }> = [];
     const latestRun = await getLatestAzureReportRun();
     if (latestRun && prisma) {
       try {
@@ -994,12 +950,14 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
     let resolvedName = queryName;
     let resolvedId = linkedAccountId;
 
-    // 1. Match from budgets list
-    const matchedBudget = budgets.find((b) =>
+    // 1. Match from budgets list (prefer active BUDGETED row if multiple exist)
+    const matchesBudgetSub = (b: typeof budgets[number]) =>
       b.subscriptionId.toLowerCase() === linkedAccountId.toLowerCase() ||
       b.subscriptionName?.toLowerCase() === linkedAccountId.toLowerCase() ||
-      (queryName && b.subscriptionName?.toLowerCase() === queryName.toLowerCase())
-    );
+      (queryName && b.subscriptionName?.toLowerCase() === queryName.toLowerCase());
+    const matchedBudget =
+      budgets.find((b) => isActiveBudget(b) && matchesBudgetSub(b)) ||
+      budgets.find(matchesBudgetSub);
     if (matchedBudget) {
       if (!resolvedName && matchedBudget.subscriptionName) resolvedName = matchedBudget.subscriptionName;
       if (matchedBudget.subscriptionId) resolvedId = matchedBudget.subscriptionId;
@@ -1038,8 +996,8 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
 
     const currRec = records.find((r) => r.subscription.toLowerCase() === accountName.toLowerCase() && r.month === effectiveMonth);
     const prevRec = records.find((r) => r.subscription.toLowerCase() === accountName.toLowerCase() && r.month === prevMonthStr);
-    const currentSpend = currRec ? currRec.cost : (historicalMonthlySpend[historicalMonthlySpend.length - 1]?.cost || 0);
-    const previousSpend = prevRec ? prevRec.cost : (historicalMonthlySpend[historicalMonthlySpend.length - 2]?.cost || 0);
+    const currentSpend = currRec ? currRec.cost : 0;
+    const previousSpend = prevRec ? prevRec.cost : 0;
     const diff = currentSpend - previousSpend;
     const momChangePercent = previousSpend > 0 ? Number(((diff / previousSpend) * 100).toFixed(1)) : 0;
 
@@ -1050,57 +1008,85 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
     const stdDev = Math.sqrt(variance);
 
     // Multi-tier Resolution for Live Azure Services and Regions
-    let services: Array<{ service: string; cost: number; sharePct: number }> = [];
+    let services: Array<{
+      service: string;
+      cost: number;
+      previousCost?: number;
+      momChangePercent?: number;
+      sharePct: number;
+    }> = [];
     let regions: Array<{ region: string; cost: number; sharePct: number }> = [];
     let resourceGroups: Array<{ resourceGroup: string; cost: number; sharePct: number }> = [];
 
     // Tier 1: Query SQL database (Prisma)
     if (prisma) {
       try {
-        // 1a. Services from azureUsageRecord
-        const dbServices = await prisma.azureUsageRecord.groupBy({
-          by: ['service'],
-          where: {
-            usageMonth: effectiveMonth,
-            OR: [
-              { subscriptionId: cleanSubId },
-              { subscriptionName: accountName },
-            ],
-            isDuplicateOfEarlierRow: false,
-            isSupersededByLaterRow: false,
-          },
-          _sum: { effectiveCost: true },
-        });
+        const subFilter = {
+          OR: [
+            { subscriptionId: cleanSubId },
+            { subscriptionName: accountName },
+          ],
+          ...ACTIVE_USAGE_WHERE,
+        };
+
+        // 1a & 1b. Current services, previous-month services, and regions from azureUsageRecord
+        const [dbServices, dbPrevServices, dbRegions] = await Promise.all([
+          prisma.azureUsageRecord.groupBy({
+            by: ['service'],
+            where: {
+              usageMonth: effectiveMonth,
+              ...subFilter,
+            },
+            _sum: { effectiveCost: true },
+          }),
+          prisma.azureUsageRecord.groupBy({
+            by: ['service'],
+            where: {
+              usageMonth: prevMonthStr,
+              ...subFilter,
+            },
+            _sum: { effectiveCost: true },
+          }),
+          prisma.azureUsageRecord.groupBy({
+            by: ['region'],
+            where: {
+              usageMonth: effectiveMonth,
+              ...subFilter,
+            },
+            _sum: { effectiveCost: true },
+          }),
+        ]);
+
+        const prevServiceCostMap = new Map<string, number>();
+        for (const ps of dbPrevServices) {
+          prevServiceCostMap.set(
+            ps.service || 'Azure Services',
+            Number(Number(ps._sum.effectiveCost || 0).toFixed(2))
+          );
+        }
 
         if (dbServices.length > 0) {
           const totalSvc = dbServices.reduce((sum, s) => sum + Number(s._sum.effectiveCost || 0), 0) || 1;
           services = dbServices
             .map((s) => {
+              const serviceName = s.service || 'Azure Services';
               const cost = Number(Number(s._sum.effectiveCost || 0).toFixed(2));
+              const previousCost = prevServiceCostMap.get(serviceName) ?? 0;
+              const svcMom =
+                previousCost > 0
+                  ? Number((((cost - previousCost) / previousCost) * 100).toFixed(1))
+                  : 0;
               return {
-                service: s.service || 'Azure Services',
+                service: serviceName,
                 cost,
+                previousCost,
+                momChangePercent: svcMom,
                 sharePct: Math.round((cost / totalSvc) * 100),
               };
             })
             .filter((s) => s.cost > 0)
             .sort((a, b) => b.cost - a.cost);
         }
-
-        // 1b. Regions from azureUsageRecord
-        const dbRegions = await prisma.azureUsageRecord.groupBy({
-          by: ['region'],
-          where: {
-            usageMonth: effectiveMonth,
-            OR: [
-              { subscriptionId: cleanSubId },
-              { subscriptionName: accountName },
-            ],
-            isDuplicateOfEarlierRow: false,
-            isSupersededByLaterRow: false,
-          },
-          _sum: { effectiveCost: true },
-        });
 
         if (dbRegions.length > 0) {
           const totalRgn = dbRegions.reduce((sum, r) => sum + Number(r._sum.effectiveCost || 0), 0) || 1;

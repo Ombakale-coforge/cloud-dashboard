@@ -38,13 +38,29 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
 
     console.log('[Azure Budget Sync] Starting rate-limit-safe Azure Budgets synchronization...');
 
-    // 1. Fetch active subscriptions from existing FOCUS usage records
+    // 1. Fetch active subscriptions from existing FOCUS usage records (preferring non-null names)
     const subRecords = await prisma.azureUsageRecord.findMany({
+        where: {
+            isDuplicateOfEarlierRow: false,
+            isSupersededByLaterRow: false,
+            OR: [{ ingestionRunId: null }, { ingestionRun: { status: 'success' } }],
+        },
         select: { subscriptionId: true, subscriptionName: true },
-        distinct: ['subscriptionId'],
+        distinct: ['subscriptionId', 'subscriptionName'],
     });
 
-    const subscriptions = subRecords.filter((s) => s.subscriptionId && s.subscriptionId !== 'unknown');
+    const subNameById = new Map<string, string | null>();
+    for (const s of subRecords) {
+        if (!s.subscriptionId || s.subscriptionId === 'unknown') continue;
+        const existing = subNameById.get(s.subscriptionId);
+        if (existing === undefined || (!existing && s.subscriptionName)) {
+            subNameById.set(s.subscriptionId, s.subscriptionName || null);
+        }
+    }
+    const subscriptions = Array.from(subNameById.entries()).map(([subscriptionId, subscriptionName]) => ({
+        subscriptionId,
+        subscriptionName,
+    }));
     result.totalSubscriptions = subscriptions.length;
 
     if (subscriptions.length === 0) {
@@ -150,6 +166,12 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
                         errorMessage: `Azure 403 Forbidden: Caller lacks Cost Management Reader permission. ${errBody.slice(0, 250)}`,
                     },
                 });
+                await prisma.azureSubscriptionBudget.deleteMany({
+                    where: {
+                        subscriptionId: sub.subscriptionId,
+                        budgetName: { not: '_PERMISSION_DENIED_' },
+                    },
+                });
                 result.permissionDeniedCount++;
                 await sleep(DELAY_BETWEEN_CALLS_MS);
                 continue;
@@ -177,6 +199,12 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
                         budgetName: '_ERROR_',
                         status: 'ERROR',
                         errorMessage: `HTTP ${res.status}: ${errText.slice(0, 500)}`,
+                    },
+                });
+                await prisma.azureSubscriptionBudget.deleteMany({
+                    where: {
+                        subscriptionId: sub.subscriptionId,
+                        budgetName: { not: '_ERROR_' },
                     },
                 });
                 result.errorCount++;
@@ -208,6 +236,12 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
                         subscriptionName: sub.subscriptionName,
                         budgetName: '_UNBUDGETED_',
                         status: 'UNBUDGETED',
+                    },
+                });
+                await prisma.azureSubscriptionBudget.deleteMany({
+                    where: {
+                        subscriptionId: sub.subscriptionId,
+                        budgetName: { not: '_UNBUDGETED_' },
                     },
                 });
                 result.unbudgetedCount++;
@@ -251,6 +285,13 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
                         },
                     });
                 }
+                const syncedNames = budgets.map((b: any) => b.name);
+                await prisma.azureSubscriptionBudget.deleteMany({
+                    where: {
+                        subscriptionId: sub.subscriptionId,
+                        budgetName: { notIn: syncedNames },
+                    },
+                });
                 result.budgetedCount++;
                 console.log(`[Azure Budget Sync] ✓ Synced ${budgets.length} budget(s) for ${sub.subscriptionName || sub.subscriptionId}`);
             }

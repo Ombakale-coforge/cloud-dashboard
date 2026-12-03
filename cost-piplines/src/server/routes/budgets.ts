@@ -18,9 +18,8 @@ import {
   shouldSendThresholdAlert,
   upsertBudget,
   seedAllAccountBudgetsFromLastMonthSpend,
-  computeBudgetEvaluation,
 } from '../services/accountBudgetService.ts';
-import { requireAuth } from '../auth/middleware.ts';
+import { requireAuth, requireRole } from '../auth/middleware.ts';
 import {
   findOwnedAccount,
   getOwnedCloudAccounts,
@@ -122,34 +121,10 @@ router.get('/cloud-accounts', async (req: Request, res: Response) => {
       const lastSpend = acc.previousSpend > 0 ? acc.previousSpend : acc.currentSpend;
       const defaultBudgetLimit = acc.suggestedBudget || (lastSpend > 0 ? Math.round(lastSpend * 1.05 * 100) / 100 : 100);
 
-      const effectiveBudget = matchedBudget || {
-        id: -1,
-        cloudProvider: acc.cloudProvider,
-        accountId: acc.accountId,
-        accountName: acc.accountName,
-        parentAccountId: acc.parentAccountId || null,
-        monthlyBudget: defaultBudgetLimit,
-        billingCurrency: acc.billingCurrency,
-        alertEmail: acc.ownerEmail || 'finops@company.com',
-        alertEmails: acc.ownerEmail ? [acc.ownerEmail] : ['finops@company.com'],
-        contactName: acc.ownerName || `${acc.accountName} Team`,
-        isActive: true,
-        ...computeBudgetEvaluation(acc.currentSpend, defaultBudgetLimit),
-        currentSpend: acc.currentSpend,
-        previousSpend: acc.previousSpend,
-        momChangePercent: acc.momChangePercent,
-        evaluationMonth: acc.evaluationMonth,
-        topCostDriver: acc.topCostDriver,
-        topServices: acc.topServices,
-        nativeCurrency: acc.billingCurrency,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
       return {
         ...acc,
         suggestedBudget: defaultBudgetLimit,
-        manualBudget: effectiveBudget,
+        manualBudget: matchedBudget || null,
       };
     });
 
@@ -164,10 +139,12 @@ router.get('/cloud-accounts', async (req: Request, res: Response) => {
 });
 
 // Seed default budget (last month spend + 5%) for all accounts in AWS, Azure, GCP
-router.post('/seed-default-budgets', async (req: Request, res: Response) => {
+router.post('/seed-default-budgets', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const margin = typeof req.body?.marginPercent === 'number' ? req.body.marginPercent : 5;
-    const result = await seedAllAccountBudgetsFromLastMonthSpend(margin);
+    const fallbackEmail =
+      typeof req.body?.fallbackEmail === 'string' ? req.body.fallbackEmail : undefined;
+    const result = await seedAllAccountBudgetsFromLastMonthSpend(margin, fallbackEmail);
     return res.json({
       success: true,
       message: `Seeded default budgets (last month spend + ${margin}%) for all accounts.`,
@@ -381,7 +358,7 @@ router.get('/', async (req: Request, res: Response) => {
 });
 
 // 3. Create or update a manual account budget (auto-notifies if threshold crossed)
-router.post('/', async (req: Request, res: Response) => {
+router.post('/', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const {
       cloudProvider,
@@ -462,7 +439,7 @@ router.post('/', async (req: Request, res: Response) => {
 });
 
 // 4. Delete a manual account budget
-router.delete('/:id', async (req: Request, res: Response) => {
+router.delete('/:id', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isFinite(id) || id <= 0) {
@@ -480,7 +457,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
 });
 
 // 5. Instant email button: send current usage details for a saved manual budget
-router.post('/:id/send-email', async (req: Request, res: Response) => {
+router.post('/:id/send-email', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isFinite(id) || id <= 0) {
@@ -526,7 +503,7 @@ router.post('/:id/send-email', async (req: Request, res: Response) => {
 });
 
 // 6. Instant email button directly from any cloud account row (AWS, Azure, or GCP)
-router.post('/send-account-email', async (req: Request, res: Response) => {
+router.post('/send-account-email', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const {
       cloudProvider,
@@ -642,7 +619,7 @@ router.post('/send-account-email', async (req: Request, res: Response) => {
 });
 
 // 7. Evaluate all active manual budgets and send threshold emails (50%, 75%, 100%, OVER_BUDGET)
-router.post('/evaluate', async (req: Request, res: Response) => {
+router.post('/evaluate', requireAuth, requireRole('admin'), async (req: Request, res: Response) => {
   try {
     const providerParam = String(req.body?.provider || req.query.provider || 'all').toLowerCase();
     const monthParam = req.body?.month || req.query.month;

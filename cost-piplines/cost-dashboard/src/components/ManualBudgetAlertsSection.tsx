@@ -331,6 +331,7 @@ export async function sendInstantAccountBudgetEmail(
   const res = await fetch(`/api/budgets/${budgetId}/send-email`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "include",
     body: JSON.stringify({ month: selectedMonth || undefined }),
   });
   const data = await res.json().catch(() => ({}));
@@ -412,8 +413,12 @@ export function ManualBudgetAlertsSection({
       const monthQ = selectedMonth ? `&month=${encodeURIComponent(selectedMonth)}` : "";
       const fetchProvider = lockProvider ? defaultProvider : "all";
       const [budgetsRes, accountsRes] = await Promise.all([
-        fetch(`/api/budgets?provider=${encodeURIComponent(fetchProvider)}${monthQ}`),
-        fetch(`/api/budgets/cloud-accounts?provider=all${monthQ}`),
+        fetch(`/api/budgets?provider=${encodeURIComponent(fetchProvider)}${monthQ}`, {
+          credentials: "include",
+        }),
+        fetch(`/api/budgets/cloud-accounts?provider=all${monthQ}`, {
+          credentials: "include",
+        }),
       ]);
 
       if (budgetsRes.ok) {
@@ -759,6 +764,7 @@ export function ManualBudgetAlertsSection({
       const res = await fetch("/api/budgets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           cloudProvider: formProvider,
           accountId: formAccountId.trim(),
@@ -821,6 +827,7 @@ export function ManualBudgetAlertsSection({
       const res = await fetch("/api/budgets/send-account-email", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           cloudProvider: formProvider,
           accountId: formAccountId.trim(),
@@ -883,6 +890,7 @@ export function ManualBudgetAlertsSection({
       const res = await fetch("/api/budgets/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           provider: lockProvider ? defaultProvider : providerTab,
           month: selectedMonth || undefined,
@@ -910,7 +918,10 @@ export function ManualBudgetAlertsSection({
   const handleDeleteBudget = async (b: EnrichedAccountBudget) => {
     if (!confirm(`Delete manual budget for "${b.accountName}" (${b.cloudProvider.toUpperCase()})?`)) return;
     try {
-      const res = await fetch(`/api/budgets/${b.id}`, { method: "DELETE" });
+      const res = await fetch(`/api/budgets/${b.id}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
       if (res.ok) {
         setBudgets((prev) => prev.filter((item) => item.id !== b.id));
         onBudgetsChanged?.();

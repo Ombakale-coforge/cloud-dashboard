@@ -204,14 +204,7 @@ export async function runIngestionPipeline(): Promise<void> {
 
             await completeIngestionRun(ingestionRunId, counters);
 
-            try {
-                await retireOldRunsForPeriod(exportPeriod, ingestionRunId);
-            } catch (retireErr: any) {
-                logger.warn('Non-fatal warning while retiring older runs for period', {
-                    exportPeriod,
-                    message: retireErr.message,
-                });
-            }
+            await retireOldRunsForPeriod(exportPeriod, ingestionRunId);
 
             periodsProcessed += 1;
         } catch (err: any) {

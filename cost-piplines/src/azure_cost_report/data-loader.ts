@@ -53,6 +53,10 @@ export async function loadActiveUsageRecords(prisma = getPrismaClient()): Promis
         where: {
             isDuplicateOfEarlierRow: false,
             isSupersededByLaterRow: false,
+            OR: [
+                { ingestionRunId: null },
+                { ingestionRun: { status: 'success' } },
+            ],
         },
         select: {
             usageMonth: true,

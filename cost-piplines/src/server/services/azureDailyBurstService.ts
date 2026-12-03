@@ -79,15 +79,23 @@ export interface BurstEvaluationSummary {
   results: BurstNotificationResult[];
 }
 
+export function parseNonNegativeNumber(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
 export const DEFAULT_BURST_CONFIG = {
-  thresholdPercent: Number(process.env.AZURE_BURST_THRESHOLD_PERCENT || '10'),
-  minCostFloorInr: Number(
-    process.env.AZURE_BURST_MIN_COST_INR || process.env.AZURE_BURST_MIN_DELTA_INR || '500'
+  thresholdPercent: parseNonNegativeNumber(process.env.AZURE_BURST_THRESHOLD_PERCENT, 10),
+  minCostFloorInr: parseNonNegativeNumber(
+    process.env.AZURE_BURST_MIN_COST_INR ?? process.env.AZURE_BURST_MIN_DELTA_INR,
+    500
   ),
-  minCostFloorUsd: Number(
-    process.env.AZURE_BURST_MIN_COST_USD || process.env.AZURE_BURST_MIN_DELTA_USD || '10'
+  minCostFloorUsd: parseNonNegativeNumber(
+    process.env.AZURE_BURST_MIN_COST_USD ?? process.env.AZURE_BURST_MIN_DELTA_USD,
+    10
   ),
-  dataLagDays: Number(process.env.AZURE_BURST_DATA_LAG_DAYS || '1'),
+  dataLagDays: parseNonNegativeNumber(process.env.AZURE_BURST_DATA_LAG_DAYS, 1),
 };
 
 function round2(n: number): number {
@@ -284,7 +292,11 @@ export function detectDailyBursts(
     });
   }
 
-  bursts.sort((a, b) => b.currentDayCost - a.currentDayCost);
+  bursts.sort(
+    (a, b) =>
+      convertAzureInrToUsd(b.currentDayCost, b.billingCurrency) -
+      convertAzureInrToUsd(a.currentDayCost, a.billingCurrency)
+  );
   return { subscriptionsEvaluated: subs.size, bursts };
 }
 
@@ -481,6 +493,15 @@ async function resolveEvaluationDate(
       WHERE [is_duplicate_of_earlier_row] = 0
         AND [is_superseded_by_later_row] = 0
         AND [is_excluded_from_alerts] = 0
+        AND (
+          [ingestion_run_id] IS NULL
+          OR EXISTS (
+            SELECT 1
+            FROM [dbo].[azure_ingestion_runs] r
+            WHERE r.[id] = [dbo].[azure_usage_records].[ingestion_run_id]
+              AND r.[status] = 'success'
+          )
+        )
         AND [usage_date] <= CAST(${maxAllowedDate} AS DATE)
     `;
     const raw = rows[0]?.latest_date;
@@ -538,6 +559,15 @@ async function loadEvaluationDayUsage(
         WHERE [is_duplicate_of_earlier_row] = 0
           AND [is_superseded_by_later_row] = 0
           AND [is_excluded_from_alerts] = 0
+          AND (
+            [ingestion_run_id] IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM [dbo].[azure_ingestion_runs] r
+              WHERE r.[id] = [dbo].[azure_usage_records].[ingestion_run_id]
+                AND r.[status] = 'success'
+            )
+          )
           AND [usage_date] = CAST(${evaluationDate} AS DATE)
           AND LOWER(COALESCE([charge_type], '')) = 'usage'
         GROUP BY [subscription_id], [service]
@@ -553,6 +583,15 @@ async function loadEvaluationDayUsage(
         WHERE [is_duplicate_of_earlier_row] = 0
           AND [is_superseded_by_later_row] = 0
           AND [is_excluded_from_alerts] = 0
+          AND (
+            [ingestion_run_id] IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM [dbo].[azure_ingestion_runs] r
+              WHERE r.[id] = [dbo].[azure_usage_records].[ingestion_run_id]
+                AND r.[status] = 'success'
+            )
+          )
           AND [usage_date] = CAST(${evaluationDate} AS DATE)
         GROUP BY [subscription_id], [service]
       `;
@@ -586,6 +625,15 @@ async function loadPreviousMonthUsage(
         WHERE [is_duplicate_of_earlier_row] = 0
           AND [is_superseded_by_later_row] = 0
           AND [is_excluded_from_alerts] = 0
+          AND (
+            [ingestion_run_id] IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM [dbo].[azure_ingestion_runs] r
+              WHERE r.[id] = [dbo].[azure_usage_records].[ingestion_run_id]
+                AND r.[status] = 'success'
+            )
+          )
           AND [usage_month] = ${previousMonth}
           AND LOWER(COALESCE([charge_type], '')) = 'usage'
         GROUP BY [subscription_id], [service]
@@ -601,6 +649,15 @@ async function loadPreviousMonthUsage(
         WHERE [is_duplicate_of_earlier_row] = 0
           AND [is_superseded_by_later_row] = 0
           AND [is_excluded_from_alerts] = 0
+          AND (
+            [ingestion_run_id] IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM [dbo].[azure_ingestion_runs] r
+              WHERE r.[id] = [dbo].[azure_usage_records].[ingestion_run_id]
+                AND r.[status] = 'success'
+            )
+          )
           AND [usage_month] = ${previousMonth}
         GROUP BY [subscription_id], [service]
       `;
@@ -638,6 +695,7 @@ async function recordBurstAlertAudit(
   if (!prisma) return;
   try {
     await ensureAlertTablesExist(prisma);
+    const canonicalSubId = cleanSubscriptionId(burst.subscriptionId) || burst.subscriptionId;
     const driversJson = JSON.stringify(burst.topDrivers);
     const recipientsStr = recipients.join(', ');
     const sentBit = emailResult.sent ? 1 : 0;
@@ -646,7 +704,10 @@ async function recordBurstAlertAudit(
     await prisma.$executeRaw`
       DELETE FROM [dbo].[azure_daily_burst_alerts]
       WHERE [evaluation_date] = ${burst.evaluationDate}
-        AND [subscription_id] = ${burst.subscriptionId}
+        AND (
+          [subscription_id] = ${canonicalSubId}
+          OR [subscription_id] = ${burst.subscriptionId}
+        )
     `;
 
     await prisma.$executeRaw`
@@ -671,7 +732,7 @@ async function recordBurstAlertAudit(
       VALUES (
         ${burst.evaluationDate},
         ${burst.previousMonth},
-        ${burst.subscriptionId},
+        ${canonicalSubId},
         ${burst.subscriptionName},
         ${burst.previousMonthCost},
         ${burst.currentDayCost},
@@ -807,19 +868,23 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
       });
     } catch (err: any) {
       failedCount++;
+      const failedResult: EmailDeliveryResult = {
+        sent: false,
+        previewed: false,
+        transport: 'preview',
+        recipients: recipientInfo.recipients,
+        subject,
+        previewPath: '',
+        error: err?.message || String(err),
+      };
+      if (!dryRun) {
+        await recordBurstAlertAudit(burst, recipientInfo.recipients, recipientInfo.usedFallback, failedResult);
+      }
       results.push({
         burst,
         recipients: recipientInfo.recipients,
         usedFallback: recipientInfo.usedFallback,
-        emailResult: {
-          sent: false,
-          previewed: false,
-          transport: 'preview',
-          recipients: recipientInfo.recipients,
-          subject,
-          previewPath: '',
-          error: err?.message || String(err),
-        },
+        emailResult: failedResult,
       });
     }
   }

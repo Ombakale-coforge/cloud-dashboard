@@ -270,9 +270,6 @@ export function AzureSubscriptionsPage() {
                 <Badge variant="outline" className="text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-800">
                   Coforge Limited (EnterpriseMaster-PROD-GBL)
                 </Badge>
-                <Badge variant="outline" className="text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-800">
-                  FOCUS 1.0 Export
-                </Badge>
               </div>
               <p className="text-xs text-muted-foreground">
                 Subscription inventory, billing trajectory, and budget enforcement
