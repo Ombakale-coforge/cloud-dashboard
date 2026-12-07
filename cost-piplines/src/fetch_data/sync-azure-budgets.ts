@@ -10,10 +10,69 @@ import { getPrismaClient, disconnectDb } from '../azure_cost_report/db.ts';
 import { ensureAlertTablesExist } from '../server/db-alert-tables.ts';
 
 const ARM_API_VERSION = '2023-05-01';
-const DELAY_BETWEEN_CALLS_MS = 250;
+const DELAY_BETWEEN_CALLS_MS = 150;
+const SYNC_CONCURRENCY = 5;
 
 function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function parseAzureBudgetScope(budgetId?: string | null): {
+    scopeType: 'SUBSCRIPTION' | 'RESOURCE_GROUP';
+    resourceGroup: string | null;
+} {
+    const m = String(budgetId || '').match(/\/resourceGroups\/([^/]+)\//i);
+    return m
+        ? { scopeType: 'RESOURCE_GROUP', resourceGroup: m[1] }
+        : { scopeType: 'SUBSCRIPTION', resourceGroup: null };
+}
+
+function sentinelBudgetResourceId(subId: string, sentinelName: string): string {
+    return `${subId.trim().toLowerCase()}/${sentinelName.toLowerCase()}`.slice(0, 450);
+}
+
+async function upsertSentinelBudgetRow(
+    prisma: any,
+    sub: { subscriptionId: string; subscriptionName: string | null },
+    budgetName: string,
+    status: string,
+    errorMessage: string | null
+) {
+    const budgetResourceId = sentinelBudgetResourceId(sub.subscriptionId, budgetName);
+    await prisma.azureSubscriptionBudget.upsert({
+        where: { budgetResourceId },
+        update: {
+            subscriptionName: sub.subscriptionName,
+            budgetName,
+            scopeType: 'SUBSCRIPTION',
+            resourceGroup: null,
+            category: 'Cost',
+            filterJson: null,
+            amount: null,
+            azureCurrentSpend: null,
+            azureForecastSpend: null,
+            status,
+            errorMessage,
+            lastSyncedAt: new Date(),
+        },
+        create: {
+            subscriptionId: sub.subscriptionId,
+            subscriptionName: sub.subscriptionName,
+            budgetName,
+            budgetResourceId,
+            scopeType: 'SUBSCRIPTION',
+            resourceGroup: null,
+            category: 'Cost',
+            status,
+            errorMessage,
+        },
+    });
+    await prisma.azureSubscriptionBudget.deleteMany({
+        where: {
+            subscriptionId: sub.subscriptionId,
+            budgetResourceId: { not: budgetResourceId },
+        },
+    });
 }
 
 export interface BudgetSyncResult {
@@ -21,6 +80,8 @@ export interface BudgetSyncResult {
     budgetedCount: number;
     unbudgetedCount: number;
     permissionDeniedCount: number;
+    wrongTenantCount: number;
+    notFoundCount: number;
     errorCount: number;
 }
 
@@ -33,6 +94,8 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
         budgetedCount: 0,
         unbudgetedCount: 0,
         permissionDeniedCount: 0,
+        wrongTenantCount: 0,
+        notFoundCount: 0,
         errorCount: 0,
     };
 
@@ -86,222 +149,250 @@ export async function syncAzureBudgets(options: { dryRun?: boolean } = {}): Prom
         console.warn('[Azure Budget Sync] Marking subscriptions as PERMISSION_DENIED due to missing Azure credentials.');
         
         for (const sub of subscriptions) {
-            await prisma.azureSubscriptionBudget.upsert({
-                where: {
-                    subscriptionId_budgetName: {
-                        subscriptionId: sub.subscriptionId,
-                        budgetName: '_PERMISSION_DENIED_',
-                    },
-                },
-                update: {
-                    subscriptionName: sub.subscriptionName,
-                    status: 'PERMISSION_DENIED',
-                    errorMessage: `Credential authentication failed: ${err.message.slice(0, 500)}`,
-                    lastSyncedAt: new Date(),
-                },
-                create: {
-                    subscriptionId: sub.subscriptionId,
-                    subscriptionName: sub.subscriptionName,
-                    budgetName: '_PERMISSION_DENIED_',
-                    status: 'PERMISSION_DENIED',
-                    errorMessage: `Credential authentication failed: ${err.message.slice(0, 500)}`,
-                },
-            });
+            await upsertSentinelBudgetRow(
+                prisma,
+                sub,
+                '_PERMISSION_DENIED_',
+                'PERMISSION_DENIED',
+                `Credential authentication failed: ${err.message.slice(0, 500)}`
+            );
             result.permissionDeniedCount += 1;
         }
         return result;
     }
 
-    // 3. Sequentially query each subscription with controlled pacing & 429 retry
-    for (const sub of subscriptions) {
-        const cleanSubId = sub.subscriptionId.replace(/^\/?subscriptions\//i, '').trim();
-        const url = `https://management.azure.com/subscriptions/${cleanSubId}/providers/Microsoft.Consumption/budgets?api-version=${ARM_API_VERSION}`;
-        
-        try {
-            let res: Response | null = null;
-            let retries = 3;
-            
-            while (retries > 0) {
-                res = await fetch(url, {
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                        'Content-Type': 'application/json',
-                    },
-                });
+    // 3. Query subscriptions with bounded concurrency & 429 retry
+    let nextIdx = 0;
+    async function worker() {
+        while (true) {
+            const idx = nextIdx++;
+            if (idx >= subscriptions.length) return;
+            const sub = subscriptions[idx];
+            const cleanSubId = sub.subscriptionId.replace(/^\/?subscriptions\//i, '').trim();
+            const url = `https://management.azure.com/subscriptions/${cleanSubId}/providers/Microsoft.Consumption/budgets?api-version=${ARM_API_VERSION}`;
 
-                if (res.status === 429) {
-                    const retryAfter = parseInt(res.headers.get('Retry-After') || '5', 10);
-                    console.warn(`[Azure Budget Sync] 429 Throttled on subscription ${sub.subscriptionId}. Waiting ${retryAfter}s...`);
-                    await sleep(retryAfter * 1000);
-                    retries--;
-                    continue;
-                }
-                break;
-            }
+            try {
+                let res: Response | null = null;
+                let retries = 3;
 
-            if (!res) throw new Error('No HTTP response received');
-
-            // Handle 403 Forbidden / Permission Denied
-            if (res.status === 403) {
-                const errBody = await res.text().catch(() => '');
-                console.warn(`[Azure Budget Sync] 🔒 Permission Denied (403) on subscription ${sub.subscriptionId}`);
-                await prisma.azureSubscriptionBudget.upsert({
-                    where: {
-                        subscriptionId_budgetName: {
-                            subscriptionId: sub.subscriptionId,
-                            budgetName: '_PERMISSION_DENIED_',
-                        },
-                    },
-                    update: {
-                        subscriptionName: sub.subscriptionName,
-                        status: 'PERMISSION_DENIED',
-                        errorMessage: `Azure 403 Forbidden: Caller lacks Cost Management Reader permission. ${errBody.slice(0, 250)}`,
-                        lastSyncedAt: new Date(),
-                    },
-                    create: {
-                        subscriptionId: sub.subscriptionId,
-                        subscriptionName: sub.subscriptionName,
-                        budgetName: '_PERMISSION_DENIED_',
-                        status: 'PERMISSION_DENIED',
-                        errorMessage: `Azure 403 Forbidden: Caller lacks Cost Management Reader permission. ${errBody.slice(0, 250)}`,
-                    },
-                });
-                await prisma.azureSubscriptionBudget.deleteMany({
-                    where: {
-                        subscriptionId: sub.subscriptionId,
-                        budgetName: { not: '_PERMISSION_DENIED_' },
-                    },
-                });
-                result.permissionDeniedCount++;
-                await sleep(DELAY_BETWEEN_CALLS_MS);
-                continue;
-            }
-
-            if (!res.ok) {
-                const errText = await res.text().catch(() => '');
-                console.warn(`[Azure Budget Sync] ⚠️ HTTP ${res.status} on subscription ${sub.subscriptionId}: ${errText.slice(0, 150)}`);
-                await prisma.azureSubscriptionBudget.upsert({
-                    where: {
-                        subscriptionId_budgetName: {
-                            subscriptionId: sub.subscriptionId,
-                            budgetName: '_ERROR_',
-                        },
-                    },
-                    update: {
-                        subscriptionName: sub.subscriptionName,
-                        status: 'ERROR',
-                        errorMessage: `HTTP ${res.status}: ${errText.slice(0, 500)}`,
-                        lastSyncedAt: new Date(),
-                    },
-                    create: {
-                        subscriptionId: sub.subscriptionId,
-                        subscriptionName: sub.subscriptionName,
-                        budgetName: '_ERROR_',
-                        status: 'ERROR',
-                        errorMessage: `HTTP ${res.status}: ${errText.slice(0, 500)}`,
-                    },
-                });
-                await prisma.azureSubscriptionBudget.deleteMany({
-                    where: {
-                        subscriptionId: sub.subscriptionId,
-                        budgetName: { not: '_ERROR_' },
-                    },
-                });
-                result.errorCount++;
-                await sleep(DELAY_BETWEEN_CALLS_MS);
-                continue;
-            }
-
-            const data = await res.json();
-            const budgets = data?.value || [];
-
-            if (budgets.length === 0) {
-                // Subscription is accessible, but management has not configured a budget
-                await prisma.azureSubscriptionBudget.upsert({
-                    where: {
-                        subscriptionId_budgetName: {
-                            subscriptionId: sub.subscriptionId,
-                            budgetName: '_UNBUDGETED_',
-                        },
-                    },
-                    update: {
-                        subscriptionName: sub.subscriptionName,
-                        status: 'UNBUDGETED',
-                        amount: null,
-                        errorMessage: null,
-                        lastSyncedAt: new Date(),
-                    },
-                    create: {
-                        subscriptionId: sub.subscriptionId,
-                        subscriptionName: sub.subscriptionName,
-                        budgetName: '_UNBUDGETED_',
-                        status: 'UNBUDGETED',
-                    },
-                });
-                await prisma.azureSubscriptionBudget.deleteMany({
-                    where: {
-                        subscriptionId: sub.subscriptionId,
-                        budgetName: { not: '_UNBUDGETED_' },
-                    },
-                });
-                result.unbudgetedCount++;
-            } else {
-                // Budgets found: record each budget
-                for (const b of budgets) {
-                    const props = b.properties || {};
-                    const notifications = Object.values(props.notifications || {}).map((n: any) => n.threshold).filter(Boolean);
-                    const contactEmails = Object.values(props.notifications || {}).flatMap((n: any) => n.contactEmails || []).filter(Boolean);
-
-                    await prisma.azureSubscriptionBudget.upsert({
-                        where: {
-                            subscriptionId_budgetName: {
-                                subscriptionId: sub.subscriptionId,
-                                budgetName: b.name,
-                            },
-                        },
-                        update: {
-                            subscriptionName: sub.subscriptionName,
-                            amount: props.amount !== undefined ? String(props.amount) : null,
-                            timeGrain: props.timeGrain || 'Monthly',
-                            startDate: props.timePeriod?.startDate ? new Date(props.timePeriod.startDate) : null,
-                            endDate: props.timePeriod?.endDate ? new Date(props.timePeriod.endDate) : null,
-                            thresholds: notifications.length ? JSON.stringify(notifications) : null,
-                            contactEmails: contactEmails.length ? JSON.stringify(contactEmails) : null,
-                            status: 'BUDGETED',
-                            errorMessage: null,
-                            lastSyncedAt: new Date(),
-                        },
-                        create: {
-                            subscriptionId: sub.subscriptionId,
-                            subscriptionName: sub.subscriptionName,
-                            budgetName: b.name,
-                            amount: props.amount !== undefined ? String(props.amount) : null,
-                            timeGrain: props.timeGrain || 'Monthly',
-                            startDate: props.timePeriod?.startDate ? new Date(props.timePeriod.startDate) : null,
-                            endDate: props.timePeriod?.endDate ? new Date(props.timePeriod.endDate) : null,
-                            thresholds: notifications.length ? JSON.stringify(notifications) : null,
-                            contactEmails: contactEmails.length ? JSON.stringify(contactEmails) : null,
-                            status: 'BUDGETED',
+                while (retries > 0) {
+                    res = await fetch(url, {
+                        headers: {
+                            Authorization: `Bearer ${token}`,
+                            'Content-Type': 'application/json',
                         },
                     });
-                }
-                const syncedNames = budgets.map((b: any) => b.name);
-                await prisma.azureSubscriptionBudget.deleteMany({
-                    where: {
-                        subscriptionId: sub.subscriptionId,
-                        budgetName: { notIn: syncedNames },
-                    },
-                });
-                result.budgetedCount++;
-                console.log(`[Azure Budget Sync] ✓ Synced ${budgets.length} budget(s) for ${sub.subscriptionName || sub.subscriptionId}`);
-            }
 
-            await sleep(DELAY_BETWEEN_CALLS_MS);
-        } catch (subErr: any) {
-            console.error(`[Azure Budget Sync] Error querying subscription ${sub.subscriptionId}:`, subErr.message);
-            result.errorCount++;
+                    if (res.status === 429) {
+                        const retryAfter = parseInt(res.headers.get('Retry-After') || '5', 10);
+                        console.warn(`[Azure Budget Sync] 429 Throttled on subscription ${sub.subscriptionId}. Waiting ${retryAfter}s...`);
+                        await sleep(retryAfter * 1000);
+                        retries--;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (!res) throw new Error('No HTTP response received');
+
+                if (res.status === 403) {
+                    const errBody = await res.text().catch(() => '');
+                    console.warn(`[Azure Budget Sync] 🔒 Permission Denied (403) on subscription ${sub.subscriptionId}`);
+                    await upsertSentinelBudgetRow(
+                        prisma,
+                        sub,
+                        '_PERMISSION_DENIED_',
+                        'PERMISSION_DENIED',
+                        `Azure 403 Forbidden: Caller lacks Cost Management Reader permission. ${errBody.slice(0, 250)}`
+                    );
+                    result.permissionDeniedCount++;
+                    await sleep(DELAY_BETWEEN_CALLS_MS);
+                    continue;
+                }
+
+                if (res.status === 404) {
+                    console.warn(`[Azure Budget Sync] 🕳️ Not Found (404) on subscription ${sub.subscriptionId}`);
+                    await upsertSentinelBudgetRow(
+                        prisma,
+                        sub,
+                        '_NOT_FOUND_',
+                        'NOT_FOUND',
+                        'Azure 404: Subscription not found (deleted or moved).'
+                    );
+                    result.notFoundCount++;
+                    await sleep(DELAY_BETWEEN_CALLS_MS);
+                    continue;
+                }
+
+                if (!res.ok) {
+                    const errText = await res.text().catch(() => '');
+                    if (res.status === 401 && errText.includes('InvalidAuthenticationTokenTenant')) {
+                        const tenantMatch = errText.match(/tenants '([^']+)'/i);
+                        const expectedTenants = tenantMatch ? ` Expected tenant(s): ${tenantMatch[1].slice(0, 120)}.` : '';
+                        console.warn(`[Azure Budget Sync] 🔑 Wrong Tenant (401) on subscription ${sub.subscriptionId}`);
+                        await upsertSentinelBudgetRow(
+                            prisma,
+                            sub,
+                            '_WRONG_TENANT_',
+                            'WRONG_TENANT',
+                            `Azure 401 Wrong Tenant: Subscription belongs to another Entra tenant.${expectedTenants}`
+                        );
+                        result.wrongTenantCount++;
+                    } else {
+                        console.warn(`[Azure Budget Sync] ⚠️ HTTP ${res.status} on subscription ${sub.subscriptionId}: ${errText.slice(0, 150)}`);
+                        await upsertSentinelBudgetRow(
+                            prisma,
+                            sub,
+                            '_ERROR_',
+                            'ERROR',
+                            `HTTP ${res.status}: ${errText.slice(0, 500)}`
+                        );
+                        result.errorCount++;
+                    }
+                    await sleep(DELAY_BETWEEN_CALLS_MS);
+                    continue;
+                }
+
+                const data = await res.json();
+                const budgets = data?.value || [];
+
+                if (budgets.length === 0) {
+                    await upsertSentinelBudgetRow(
+                        prisma,
+                        sub,
+                        '_UNBUDGETED_',
+                        'UNBUDGETED',
+                        null
+                    );
+                    result.unbudgetedCount++;
+                } else {
+                    const existingRows = await prisma.azureSubscriptionBudget.findMany({
+                        where: { subscriptionId: sub.subscriptionId },
+                        select: { budgetResourceId: true, amount: true },
+                    });
+                    const existingAmountByResId = new Map<string, number | null>(
+                        existingRows.map((row: any) => [
+                            String(row.budgetResourceId || '').trim().toLowerCase(),
+                            row.amount !== null && row.amount !== undefined ? Number(row.amount) : null,
+                        ])
+                    );
+
+                    const syncedResourceIds: string[] = [];
+                    for (const b of budgets) {
+                        const props = b.properties || {};
+                        const { scopeType, resourceGroup } = parseAzureBudgetScope(b.id);
+                        const budgetResourceId = String(b.id || `${sub.subscriptionId}/${b.name}`)
+                            .trim()
+                            .toLowerCase()
+                            .slice(0, 450);
+                        syncedResourceIds.push(budgetResourceId);
+
+                        const category = String(props.category || 'Cost').slice(0, 32);
+                        const filterJson =
+                            props.filter && Object.keys(props.filter).length > 0
+                                ? JSON.stringify(props.filter).slice(0, 2048)
+                                : null;
+                        const azureCurrentSpend =
+                            props.currentSpend?.amount !== undefined && props.currentSpend?.amount !== null
+                                ? String(Number(props.currentSpend.amount).toFixed(2))
+                                : null;
+                        const azureForecastSpend =
+                            props.forecastSpend?.amount !== undefined && props.forecastSpend?.amount !== null
+                                ? String(Number(props.forecastSpend.amount).toFixed(2))
+                                : null;
+                        const currency = String(props.currentSpend?.unit || 'INR').slice(0, 16);
+                        const notifications = Object.values(props.notifications || {})
+                            .map((n: any) => n.threshold)
+                            .filter(Boolean);
+                        const contactEmails = Array.from(
+                            new Set(
+                                Object.values(props.notifications || {})
+                                    .flatMap((n: any) => n.contactEmails || [])
+                                    .map((e: any) => String(e || '').trim().toLowerCase())
+                                    .filter(Boolean)
+                            )
+                        );
+                        const newAmount =
+                            props.amount !== undefined && props.amount !== null ? Number(props.amount) : null;
+                        const prevAmount = existingAmountByResId.get(budgetResourceId);
+                        const amountChanged =
+                            prevAmount !== undefined &&
+                            prevAmount !== null &&
+                            newAmount !== null &&
+                            Math.abs(prevAmount - newAmount) > 0.01;
+
+                        await prisma.azureSubscriptionBudget.upsert({
+                            where: { budgetResourceId },
+                            update: {
+                                subscriptionId: sub.subscriptionId,
+                                subscriptionName: sub.subscriptionName,
+                                budgetName: b.name,
+                                scopeType,
+                                resourceGroup,
+                                category,
+                                filterJson,
+                                amount: props.amount !== undefined ? String(props.amount) : null,
+                                azureCurrentSpend,
+                                azureForecastSpend,
+                                currency,
+                                timeGrain: props.timeGrain || 'Monthly',
+                                startDate: props.timePeriod?.startDate ? new Date(props.timePeriod.startDate) : null,
+                                endDate: props.timePeriod?.endDate ? new Date(props.timePeriod.endDate) : null,
+                                thresholds: notifications.length ? JSON.stringify(notifications) : null,
+                                contactEmails: contactEmails.length ? JSON.stringify(contactEmails) : null,
+                                status: 'BUDGETED',
+                                errorMessage: null,
+                                ...(amountChanged
+                                    ? {
+                                          lastNotifiedThreshold: null,
+                                          lastNotifiedMonth: null,
+                                          lastNotifiedAt: null,
+                                      }
+                                    : {}),
+                                lastSyncedAt: new Date(),
+                            },
+                            create: {
+                                subscriptionId: sub.subscriptionId,
+                                subscriptionName: sub.subscriptionName,
+                                budgetName: b.name,
+                                budgetResourceId,
+                                scopeType,
+                                resourceGroup,
+                                category,
+                                filterJson,
+                                amount: props.amount !== undefined ? String(props.amount) : null,
+                                azureCurrentSpend,
+                                azureForecastSpend,
+                                currency,
+                                timeGrain: props.timeGrain || 'Monthly',
+                                startDate: props.timePeriod?.startDate ? new Date(props.timePeriod.startDate) : null,
+                                endDate: props.timePeriod?.endDate ? new Date(props.timePeriod.endDate) : null,
+                                thresholds: notifications.length ? JSON.stringify(notifications) : null,
+                                contactEmails: contactEmails.length ? JSON.stringify(contactEmails) : null,
+                                status: 'BUDGETED',
+                            },
+                        });
+                    }
+                    await prisma.azureSubscriptionBudget.deleteMany({
+                        where: {
+                            subscriptionId: sub.subscriptionId,
+                            budgetResourceId: { notIn: syncedResourceIds },
+                        },
+                    });
+                    result.budgetedCount++;
+                    console.log(`[Azure Budget Sync] ✓ Synced ${budgets.length} budget(s) for ${sub.subscriptionName || sub.subscriptionId}`);
+                }
+
+                await sleep(DELAY_BETWEEN_CALLS_MS);
+            } catch (subErr: any) {
+                console.error(`[Azure Budget Sync] Error querying subscription ${sub.subscriptionId}:`, subErr.message);
+                result.errorCount++;
+            }
         }
     }
+
+    const workerCount = Math.min(SYNC_CONCURRENCY, subscriptions.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     console.log('[Azure Budget Sync] Synchronization completed:', result);
     return result;

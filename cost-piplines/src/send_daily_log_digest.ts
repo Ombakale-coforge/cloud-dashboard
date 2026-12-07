@@ -36,6 +36,7 @@ dotenv.config({ path: path.resolve(ROOT_DIR, '.env') });
 export const EXPECTED_DAILY_JOBS = [
   'daily-data-refresh',
   'daily-cost-report-email',
+  'daily-budget-emails',
   'azure-daily-cost-burst-alerts',
 ] as const;
 

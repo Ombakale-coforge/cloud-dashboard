@@ -79,7 +79,59 @@ export interface RawRbacRow {
 export interface ResolvedPrincipal {
   displayName: string | null;
   emailOrUpn: string | null;
+  odataType?: string | null;
 }
+
+export interface AzureSubscriptionOwnerEntry {
+  subscriptionId: string;
+  subscriptionName: string;
+  subTagEmails: string[];
+  rgTagEmailsByRg: Map<string, string[]>;
+  rbacSubOwnerEmails: string[];
+  rbacRgOwnerEmailsByRg: Map<string, string[]>;
+}
+
+export interface AzureManualBudgetContactRow {
+  accountId: string;
+  accountName?: string | null;
+  alertEmail?: string | null;
+  alertEmails?: string[] | null;
+  contactName?: string | null;
+  isActive?: boolean;
+}
+
+export interface AzureBudgetContactRow {
+  subscriptionId: string;
+  subscriptionName?: string | null;
+  resourceGroup?: string | null;
+  scopeType?: string | null;
+  contactEmails?: string | string[] | null;
+  status?: string | null;
+  amount?: unknown;
+  endDate?: Date | string | null;
+}
+
+export type AzureRecipientPrimarySource =
+  | 'curated'
+  | 'rbac_rg_owner'
+  | 'rbac_sub_owner'
+  | 'fallback'
+  | 'none';
+
+export interface AzureAlertRecipientResolution {
+  recipients: string[];
+  contactName: string | null;
+  source: AzureRecipientPrimarySource;
+  sourcesUsed: string[];
+  usedFallback: boolean;
+}
+
+export const AZURE_FALLBACK_ROUTING_BANNER_HTML = `<div style="margin:0 0 16px;padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;font-size:12px;color:#92400e;">
+  <strong>Fallback Routing:</strong> No owner email could be found for this Azure subscription (checked manual budgets, Azure ARM budget contacts, owner tags, and RBAC Owners &mdash; subscription may belong to another Entra tenant). Add an owner in FinOps Budgets to route future alerts directly.
+</div>`;
+
+export const AZURE_FALLBACK_ROUTING_BANNER_TEXT =
+  'Fallback Routing: No owner email could be found for this Azure subscription (checked manual budgets, Azure ARM budget contacts, owner tags, and RBAC Owners - subscription may belong to another Entra tenant). Add an owner in FinOps Budgets to route future alerts directly.';
 
 function clean(val: unknown): string {
   return typeof val === 'string' ? val.trim() : val == null ? '' : String(val).trim();
@@ -94,6 +146,59 @@ export function extractEmails(raw: unknown): string[] {
 
 export function normalizeSubscriptionId(raw: string): string {
   return clean(raw).replace(/^\/subscriptions\//i, '').replace(/\/+$/, '').toLowerCase();
+}
+
+function normalizeDisplayName(raw: unknown): string {
+  return clean(raw).replace(/[\u2010-\u2015]/g, '-').toLowerCase();
+}
+
+export function isHumanOrGroupPrincipal(
+  principalType?: string | null,
+  odataType?: string | null
+): boolean {
+  if (clean(principalType).toLowerCase() === 'serviceprincipal') return false;
+  if (clean(odataType).toLowerCase().includes('serviceprincipal')) return false;
+  return true;
+}
+
+export function parseEmailSources(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return Array.from(new Set(raw.flatMap((item) => extractEmails(item))));
+  }
+  const text = clean(raw);
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(parsed.flatMap((item) => extractEmails(item))));
+      }
+    } catch {
+      // fall through to extractEmails
+    }
+  }
+  return extractEmails(text);
+}
+
+export function resolveGlobalAlertCcEmails(overrideCc?: string | string[] | null): string[] {
+  return parseEmailSources(
+    overrideCc ??
+      (process.env.ALERT_CC_EMAIL ||
+        process.env.AZURE_BURST_CC_EMAIL ||
+        process.env.BURST_ALERT_CC_EMAIL ||
+        '')
+  );
+}
+
+export function resolveAzureFallbackEmails(overrideFallback?: string | string[] | null): string[] {
+  return parseEmailSources(
+    overrideFallback ??
+      (process.env.ALERT_FALLBACK_EMAIL ||
+        process.env.AZURE_BURST_FALLBACK_EMAIL ||
+        process.env.BURST_ALERT_FALLBACK_EMAIL ||
+        process.env.ALERT_EMAIL_TO ||
+        '')
+  );
 }
 
 function pickTagValue(tags: Record<string, unknown> | null | undefined, keys: RegExp): string | null {
@@ -256,6 +361,275 @@ export function buildAzureOwnershipIndex(
   return out;
 }
 
+export function buildAzureSubscriptionOwnerDirectory(
+  subs: RawSubRow[],
+  rgs: RawRgRow[],
+  rbacRows: RawRbacRow[],
+  resolvedPrincipals: Map<string, ResolvedPrincipal>
+): Map<string, AzureSubscriptionOwnerEntry> {
+  const buckets = new Map<
+    string,
+    {
+      subscriptionId: string;
+      subscriptionName: string;
+      subTagEmails: Set<string>;
+      rgTagEmailsByRg: Map<string, Set<string>>;
+      rbacSubOwnerEmails: Set<string>;
+      rbacRgOwnerEmailsByRg: Map<string, Set<string>>;
+    }
+  >();
+
+  const getOrCreate = (rawSubId: string, subName?: string) => {
+    const subId = normalizeSubscriptionId(rawSubId);
+    if (!subId) return null;
+    let entry = buckets.get(subId);
+    if (!entry) {
+      entry = {
+        subscriptionId: subId,
+        subscriptionName: clean(subName) || subId,
+        subTagEmails: new Set(),
+        rgTagEmailsByRg: new Map(),
+        rbacSubOwnerEmails: new Set(),
+        rbacRgOwnerEmailsByRg: new Map(),
+      };
+      buckets.set(subId, entry);
+    } else if (entry.subscriptionName === entry.subscriptionId && clean(subName)) {
+      entry.subscriptionName = clean(subName);
+    }
+    return entry;
+  };
+
+  const addToMapSet = (map: Map<string, Set<string>>, key: string, emails: string[]) => {
+    if (!key || emails.length === 0) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set();
+      map.set(key, set);
+    }
+    emails.forEach((em) => set!.add(em));
+  };
+
+  for (const s of subs) {
+    const entry = getOrCreate(s.subscriptionId, s.name);
+    if (!entry || !s.tags || typeof s.tags !== 'object') continue;
+    for (const [rawK, rawV] of Object.entries(s.tags)) {
+      const k = clean(rawK);
+      if (!k || !OWNER_TAG_KEY_PATTERN.test(k)) continue;
+      for (const em of extractEmails(rawV)) {
+        entry.subTagEmails.add(em);
+      }
+    }
+  }
+
+  for (const rg of rgs) {
+    const entry = getOrCreate(rg.subscriptionId);
+    const rgKey = clean(rg.name).toLowerCase();
+    if (!entry || !rgKey || !rg.tags || typeof rg.tags !== 'object') continue;
+    for (const [rawK, rawV] of Object.entries(rg.tags)) {
+      const k = clean(rawK);
+      if (!k || !OWNER_TAG_KEY_PATTERN.test(k)) continue;
+      addToMapSet(entry.rgTagEmailsByRg, rgKey, extractEmails(rawV));
+    }
+  }
+
+  for (const r of rbacRows) {
+    const entry = getOrCreate(r.subscriptionId);
+    if (!entry) continue;
+    const scopeInfo = classifyRbacScope(r.scope);
+    if (scopeInfo.kind === 'other') continue;
+
+    const pid = clean(r.principalId).toLowerCase();
+    const principal = resolvedPrincipals.get(pid);
+    if (!principal?.emailOrUpn) continue;
+    if (!isHumanOrGroupPrincipal(r.principalType, principal.odataType)) continue;
+
+    const emails = extractEmails(principal.emailOrUpn);
+    if (scopeInfo.kind === 'subscription') {
+      emails.forEach((em) => entry.rbacSubOwnerEmails.add(em));
+    } else if (scopeInfo.resourceGroup) {
+      addToMapSet(entry.rbacRgOwnerEmailsByRg, scopeInfo.resourceGroup.toLowerCase(), emails);
+    }
+  }
+
+  const out = new Map<string, AzureSubscriptionOwnerEntry>();
+  for (const [subId, b] of buckets.entries()) {
+    const rgTagEmailsByRg = new Map<string, string[]>();
+    for (const [rg, set] of b.rgTagEmailsByRg.entries()) {
+      rgTagEmailsByRg.set(rg, Array.from(set));
+    }
+    const rbacRgOwnerEmailsByRg = new Map<string, string[]>();
+    for (const [rg, set] of b.rbacRgOwnerEmailsByRg.entries()) {
+      rbacRgOwnerEmailsByRg.set(rg, Array.from(set));
+    }
+    out.set(subId, {
+      subscriptionId: b.subscriptionId,
+      subscriptionName: b.subscriptionName,
+      subTagEmails: Array.from(b.subTagEmails),
+      rgTagEmailsByRg,
+      rbacSubOwnerEmails: Array.from(b.rbacSubOwnerEmails),
+      rbacRgOwnerEmailsByRg,
+    });
+  }
+  return out;
+}
+
+export function resolveAzureAlertRecipients(params: {
+  subscriptionId: string;
+  subscriptionName?: string | null;
+  resourceGroup?: string | null;
+  budgetContactEmails?: string | string[] | null;
+  manualAzureBudgets?: AzureManualBudgetContactRow[];
+  syncedAzureBudgets?: AzureBudgetContactRow[];
+  ownerDirectory?: Map<string, AzureSubscriptionOwnerEntry>;
+  fallbackEmails?: string | string[] | null;
+  rbacExcludeEmails?: string | string[] | null;
+}): AzureAlertRecipientResolution {
+  const cleanSubId = normalizeSubscriptionId(params.subscriptionId);
+  const normSubName = normalizeDisplayName(params.subscriptionName);
+  const rgLower = clean(params.resourceGroup).toLowerCase();
+
+  const curated = new Set<string>();
+  const sourcesUsed: string[] = [];
+  let contactName: string | null = null;
+
+  const addUnique = (emails: string[], sourceTag: string) => {
+    let added = false;
+    for (const em of emails) {
+      if (!curated.has(em)) {
+        curated.add(em);
+        added = true;
+      }
+    }
+    if (added && !sourcesUsed.includes(sourceTag)) {
+      sourcesUsed.push(sourceTag);
+    }
+  };
+
+  // Tier 1: Manual budgets (cloud_account_budgets)
+  const activeManual = (params.manualAzureBudgets || []).filter((b) => b.isActive !== false);
+  const matchedManual = activeManual.filter((b) => {
+    const bId = normalizeSubscriptionId(b.accountId);
+    const bName = normalizeDisplayName(b.accountName);
+    const bIdAsName = normalizeDisplayName(b.accountId);
+    return (
+      (cleanSubId && bId === cleanSubId) ||
+      (normSubName && (bName === normSubName || bIdAsName === normSubName))
+    );
+  });
+  for (const m of matchedManual) {
+    if (!contactName && clean(m.contactName)) {
+      contactName = clean(m.contactName);
+    }
+    const emails = parseEmailSources(m.alertEmails?.length ? m.alertEmails : m.alertEmail);
+    addUnique(emails, 'manual_budget');
+  }
+
+  // Tier 2: Azure ARM budget contact_emails
+  if (params.budgetContactEmails) {
+    addUnique(parseEmailSources(params.budgetContactEmails), 'azure_budget_contact');
+  }
+  if (params.syncedAzureBudgets && params.syncedAzureBudgets.length > 0) {
+    const now = new Date();
+    const matchingSynced = params.syncedAzureBudgets.filter((b) => {
+      if (b.status && b.status !== 'BUDGETED') return false;
+      if (b.amount !== undefined && Number(b.amount || 0) <= 0) return false;
+      if (b.endDate && new Date(b.endDate) < now) return false;
+      const bSubId = normalizeSubscriptionId(b.subscriptionId);
+      const bSubName = normalizeDisplayName(b.subscriptionName);
+      const subMatches =
+        (cleanSubId && bSubId === cleanSubId) || (normSubName && bSubName === normSubName);
+      if (!subMatches) return false;
+      if (rgLower) {
+        return clean(b.resourceGroup).toLowerCase() === rgLower;
+      }
+      return true;
+    });
+    for (const s of matchingSynced) {
+      addUnique(parseEmailSources(s.contactEmails), 'azure_budget_contact');
+    }
+  }
+
+  // Tier 3: Azure Resource Graph Owner Tags (RG + Sub)
+  let dirEntry = cleanSubId ? params.ownerDirectory?.get(cleanSubId) : undefined;
+  if (!dirEntry && normSubName && params.ownerDirectory) {
+    for (const candidate of params.ownerDirectory.values()) {
+      if (normalizeDisplayName(candidate.subscriptionName) === normSubName) {
+        dirEntry = candidate;
+        break;
+      }
+    }
+  }
+  if (dirEntry) {
+    if (rgLower) {
+      addUnique(dirEntry.rgTagEmailsByRg.get(rgLower) || [], 'rg_owner_tag');
+    }
+    addUnique(dirEntry.subTagEmails, 'sub_owner_tag');
+  }
+
+  if (curated.size > 0) {
+    return {
+      recipients: Array.from(curated),
+      contactName,
+      source: 'curated',
+      sourcesUsed,
+      usedFallback: false,
+    };
+  }
+
+  // Tier 4: Fallback to RBAC Owners (User/Group only)
+  const excludeRaw =
+    params.rbacExcludeEmails !== undefined
+      ? params.rbacExcludeEmails
+      : process.env.AZURE_RBAC_EXCLUDE_EMAILS || '';
+  const excludeSet = new Set(parseEmailSources(excludeRaw));
+  const filterRbac = (emails: string[]) => emails.filter((em) => !excludeSet.has(em));
+
+  if (dirEntry) {
+    if (rgLower) {
+      const rgRbac = filterRbac(dirEntry.rbacRgOwnerEmailsByRg.get(rgLower) || []);
+      if (rgRbac.length > 0) {
+        return {
+          recipients: rgRbac,
+          contactName: null,
+          source: 'rbac_rg_owner',
+          sourcesUsed: ['rbac_rg_owner'],
+          usedFallback: false,
+        };
+      }
+    }
+    const subRbac = filterRbac(dirEntry.rbacSubOwnerEmails);
+    if (subRbac.length > 0) {
+      return {
+        recipients: subRbac,
+        contactName: null,
+        source: 'rbac_sub_owner',
+        sourcesUsed: ['rbac_sub_owner'],
+        usedFallback: false,
+      };
+    }
+  }
+
+  // Tier 5: Fallback / backup email
+  const fallback = parseEmailSources(params.fallbackEmails);
+  if (fallback.length > 0) {
+    return {
+      recipients: fallback,
+      contactName: null,
+      source: 'fallback',
+      sourcesUsed: ['fallback'],
+      usedFallback: true,
+    };
+  }
+
+  return {
+    recipients: [],
+    contactName: null,
+    source: 'none',
+    sourcesUsed: [],
+    usedFallback: true,
+  };
+}
+
 async function queryAllPages<T>(client: ResourceGraphClient, query: string): Promise<T[]> {
   const rows: T[] = [];
   let skipToken: string | undefined;
@@ -316,6 +690,7 @@ async function resolvePrincipalsViaGraph(
         resolved.set(id, {
           displayName: clean(obj.displayName) || null,
           emailOrUpn: principalEmails || null,
+          odataType: clean(obj['@odata.type']) || null,
         });
       }
     }
@@ -326,12 +701,17 @@ async function resolvePrincipalsViaGraph(
   return resolved;
 }
 
-async function fetchAzureOwnershipIndex(): Promise<Map<string, OwnedCloudAccount[]>> {
+interface AzureOwnershipSnapshot {
+  byEmail: Map<string, OwnedCloudAccount[]>;
+  bySub: Map<string, AzureSubscriptionOwnerEntry>;
+}
+
+async function fetchAzureOwnershipSnapshot(): Promise<AzureOwnershipSnapshot> {
   const tenantId = clean(process.env.AZURE_TENANT_ID);
   const clientId = clean(process.env.AZURE_CLIENT_ID);
   const clientSecret = clean(process.env.AZURE_CLIENT_SECRET);
   if (!tenantId || !clientId || !clientSecret) {
-    return new Map();
+    return { byEmail: new Map(), bySub: new Map() };
   }
 
   const credential = new ClientSecretCredential(tenantId, clientId, clientSecret);
@@ -372,15 +752,18 @@ async function fetchAzureOwnershipIndex(): Promise<Map<string, OwnedCloudAccount
   const uniquePrincipalIds = Array.from(new Set(rbacRows.map((r) => clean(r.principalId)).filter(Boolean)));
   const resolvedPrincipals = await resolvePrincipalsViaGraph(credential, uniquePrincipalIds);
 
-  return buildAzureOwnershipIndex(subs, rgs, rbacRows, resolvedPrincipals);
+  return {
+    byEmail: buildAzureOwnershipIndex(subs, rgs, rbacRows, resolvedPrincipals),
+    bySub: buildAzureSubscriptionOwnerDirectory(subs, rgs, rbacRows, resolvedPrincipals),
+  };
 }
 
 // ponytail: single-process in-memory 30m cache; if scaled across multiple server instances,
 // persist the resolved snapshot into a SQL Server table instead of process memory.
 let azureCache: {
   expiresAt: number;
-  index?: Map<string, OwnedCloudAccount[]>;
-  inflight?: Promise<Map<string, OwnedCloudAccount[]>>;
+  snapshot?: AzureOwnershipSnapshot;
+  inflight?: Promise<AzureOwnershipSnapshot>;
 } = { expiresAt: 0 };
 
 export function clearAzureOwnershipCache(): void {
@@ -388,38 +771,57 @@ export function clearAzureOwnershipCache(): void {
 }
 
 export function warmAzureOwnershipCache(): void {
-  getAzureOwnershipIndex(false).catch(() => {});
+  getAzureOwnershipSnapshot(false).catch(() => {});
 }
 
-async function getAzureOwnershipIndex(forceRefresh = false): Promise<Map<string, OwnedCloudAccount[]>> {
+async function getAzureOwnershipSnapshot(forceRefresh = false): Promise<AzureOwnershipSnapshot> {
   const now = Date.now();
-  if (!forceRefresh && azureCache.index && azureCache.expiresAt > now) {
-    return azureCache.index;
+  if (!forceRefresh && azureCache.snapshot && azureCache.expiresAt > now) {
+    return azureCache.snapshot;
   }
 
-  const startRefresh = (): Promise<Map<string, OwnedCloudAccount[]>> => {
+  const startRefresh = (): Promise<AzureOwnershipSnapshot> => {
     if (azureCache.inflight) return azureCache.inflight;
-    const inflight = fetchAzureOwnershipIndex()
-      .then((index) => {
-        azureCache = { expiresAt: Date.now() + CACHE_TTL_MS, index };
-        return index;
+    const inflight = fetchAzureOwnershipSnapshot()
+      .then((snapshot) => {
+        azureCache = { expiresAt: Date.now() + CACHE_TTL_MS, snapshot };
+        return snapshot;
       })
       .catch((err) => {
         console.warn('[AzureOwnership] Resource Graph refresh failed:', err?.message || err);
-        azureCache = azureCache.index ? { expiresAt: Date.now() + 60_000, index: azureCache.index } : { expiresAt: 0 };
-        return azureCache.index || new Map<string, OwnedCloudAccount[]>();
+        const fallbackSnapshot = azureCache.snapshot || { byEmail: new Map(), bySub: new Map() };
+        azureCache = azureCache.snapshot
+          ? { expiresAt: Date.now() + 60_000, snapshot: azureCache.snapshot }
+          : { expiresAt: 0 };
+        return fallbackSnapshot;
       });
-    azureCache = { expiresAt: azureCache.expiresAt, index: azureCache.index, inflight };
+    azureCache = { expiresAt: azureCache.expiresAt, snapshot: azureCache.snapshot, inflight };
     return inflight;
   };
 
-  // Stale-while-revalidate: serve cached Azure index immediately and refresh in background
-  if (!forceRefresh && azureCache.index && azureCache.index.size > 0) {
+  // Stale-while-revalidate: serve cached Azure snapshot immediately and refresh in background
+  if (
+    !forceRefresh &&
+    azureCache.snapshot &&
+    (azureCache.snapshot.byEmail.size > 0 || azureCache.snapshot.bySub.size > 0)
+  ) {
     startRefresh().catch(() => {});
-    return azureCache.index;
+    return azureCache.snapshot;
   }
 
   return startRefresh();
+}
+
+async function getAzureOwnershipIndex(forceRefresh = false): Promise<Map<string, OwnedCloudAccount[]>> {
+  const snapshot = await getAzureOwnershipSnapshot(forceRefresh);
+  return snapshot.byEmail;
+}
+
+export async function getAzureSubscriptionOwnerDirectory(
+  forceRefresh = false
+): Promise<Map<string, AzureSubscriptionOwnerEntry>> {
+  const snapshot = await getAzureOwnershipSnapshot(forceRefresh);
+  return snapshot.bySub;
 }
 
 function getLocalFallbackAzureAccounts(aliasSet: Set<string>): OwnedCloudAccount[] {

@@ -47,6 +47,21 @@ module.exports = {
       },
     },
     {
+      name: 'daily-budget-emails',
+      script: 'node_modules/tsx/dist/cli.mjs',
+      args: 'src/send_daily_budget_emails.ts --thresholds',
+      cwd: __dirname,
+      autorestart: false,
+      cron_restart: '15 9 * * *', // Runs every day at 9:15 AM (server local time)
+      watch: false,
+      time: true,
+      out_file: 'logs/cron-budget-emails-out.log',
+      error_file: 'logs/cron-budget-emails-error.log',
+      env: {
+        NODE_ENV: 'production',
+      },
+    },
+    {
       name: 'azure-daily-cost-burst-alerts',
       script: 'node_modules/tsx/dist/cli.mjs',
       args: 'src/send_azure_daily_burst_alerts.ts',

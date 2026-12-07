@@ -7,6 +7,22 @@ import { CostExplorerClient, GetCostAndUsageCommand } from '@aws-sdk/client-cost
 import { prisma } from '../db.ts';
 import { ensureAlertTablesExist } from '../db-alert-tables.ts';
 import { DEMO_GCP_PROJECTS, getBigQueryClient, resolveBillingTable } from '../routes/gcp.ts';
+import {
+  isActiveBudget,
+  normalizeMonthlyBudgetLimit,
+  resolveBudgetSpend,
+} from '../routes/azure.ts';
+import {
+  AZURE_FALLBACK_ROUTING_BANNER_HTML,
+  AZURE_FALLBACK_ROUTING_BANNER_TEXT,
+  getAzureSubscriptionOwnerDirectory,
+  normalizeSubscriptionId,
+  resolveAzureAlertRecipients,
+  resolveAzureFallbackEmails,
+  resolveGlobalAlertCcEmails,
+  type AzureBudgetContactRow,
+  type AzureSubscriptionOwnerEntry,
+} from './accountOwnershipService.ts';
 import { recordEmailAudit } from '../../logging/auditLogger.ts';
 import { convertAzureInrToUsd, getAzureUsdToInrRate } from '../../utils/azureCurrency.ts';
 
@@ -83,6 +99,13 @@ export interface EnrichedAccountBudget extends StoredAccountBudget, BudgetEvalua
   topCostDriver: string;
   topServices: TopServiceCost[];
   nativeCurrency: 'USD' | 'INR';
+  budgetSource?: 'manual' | 'azure_arm';
+  budgetName?: string | null;
+  scopeType?: 'SUBSCRIPTION' | 'RESOURCE_GROUP';
+  resourceGroup?: string | null;
+  timeGrain?: string | null;
+  usedFallbackEmail?: boolean;
+  recipientSources?: string[];
 }
 
 export interface UpsertAccountBudgetInput {
@@ -387,6 +410,7 @@ async function resolveAzureAccountsUsage(targetMonth?: string): Promise<CloudAcc
 
   if (prisma) {
     try {
+      await ensureAlertTablesExist(prisma);
       let latestRun = await prisma.azureReportRun.findFirst({
         where: { status: 'success' },
         orderBy: { id: 'desc' },
@@ -1133,9 +1157,13 @@ export function matchAccountUsage(
   const candidates = usageList.filter((u) => u.cloudProvider === budget.cloudProvider);
   const bId = budget.accountId.trim().toLowerCase();
   const bName = budget.accountName.trim().toLowerCase();
+  const bSubNorm = budget.cloudProvider === 'azure' ? normalizeSubscriptionId(budget.accountId) : '';
 
   return (
     candidates.find((u) => u.accountId.trim().toLowerCase() === bId) ||
+    (bSubNorm
+      ? candidates.find((u) => normalizeSubscriptionId(u.accountId) === bSubNorm)
+      : undefined) ||
     candidates.find((u) => u.accountName.trim().toLowerCase() === bName) ||
     candidates.find((u) => u.accountName.trim().toLowerCase() === bId) ||
     candidates.find((u) => u.accountId.trim().toLowerCase() === bName)
@@ -1303,9 +1331,11 @@ async function resolveAwsAccountTopServices(
 async function resolveAzureSubscriptionTopServices(
   accountId: string,
   accountName: string,
-  evaluationMonth: string
+  evaluationMonth: string,
+  resourceGroup?: string | null
 ): Promise<TopServiceCost[]> {
   const cleanSubId = accountId.replace(/^\/?subscriptions\//i, '').trim();
+  const cleanRg = resourceGroup ? resourceGroup.trim() : '';
 
   if (prisma && /^\d{4}-\d{2}$/.test(evaluationMonth)) {
     try {
@@ -1315,6 +1345,7 @@ async function resolveAzureSubscriptionTopServices(
           usageMonth: evaluationMonth,
           isDuplicateOfEarlierRow: false,
           isSupersededByLaterRow: false,
+          ...(cleanRg ? { resourceGroup: cleanRg } : {}),
           AND: [
             {
               OR: [
@@ -1371,6 +1402,9 @@ async function resolveAzureSubscriptionTopServices(
           (uSubId && (uSubId === normId || uSubId === normName)) ||
           (uSubName && (uSubName === normName || uSubName === normId));
         if (!matched) continue;
+        if (cleanRg && String(u.resourceGroup || u.ResourceGroup || '').trim().toLowerCase() !== cleanRg.toLowerCase()) {
+          continue;
+        }
         const svc = String(u.consumedService || 'Azure Service');
         svcMap.set(svc, (svcMap.get(svc) || 0) + (Number(u.cost) || 0));
       }
@@ -1406,7 +1440,7 @@ export async function resolveAccountSpecificTopServices(
     };
   }
 
-  const cacheKey = `${item.cloudProvider}:${item.accountId.toLowerCase()}:${item.evaluationMonth}:${item.billingCurrency}`;
+  const cacheKey = `${item.cloudProvider}:${item.accountId.toLowerCase()}:${item.resourceGroup?.toLowerCase() || ''}:${item.evaluationMonth}:${item.billingCurrency}`;
   const now = Date.now();
   const cached = accountServiceCache.get(cacheKey);
 
@@ -1433,7 +1467,8 @@ export async function resolveAccountSpecificTopServices(
         nativeServices = await resolveAzureSubscriptionTopServices(
           item.accountId,
           item.accountName,
-          item.evaluationMonth
+          item.evaluationMonth,
+          item.resourceGroup
         );
       }
 
@@ -1484,6 +1519,369 @@ export async function getEnrichedBudgets(
 
   // Highest utilization / breached budgets first
   return enriched.sort((a, b) => b.percentUsed - a.percentUsed);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Synced Azure ARM Budgets (dbo.azure_subscription_budgets) Evaluation
+// ────────────────────────────────────────────────────────────────────────────
+
+export interface SyncedAzureBudgetRow extends AzureBudgetContactRow {
+  id: number;
+  subscriptionId: string;
+  subscriptionName: string | null;
+  budgetName: string | null;
+  budgetResourceId: string;
+  scopeType: string | null;
+  resourceGroup: string | null;
+  category: string | null;
+  amount: number | string | null;
+  azureCurrentSpend: number | string | null;
+  azureForecastSpend?: number | string | null;
+  currency: string | null;
+  timeGrain: string | null;
+  endDate: Date | string | null;
+  status: string;
+  lastNotifiedThreshold?: string | null;
+  lastNotifiedMonth?: string | null;
+  lastNotifiedAt?: Date | string | null;
+  lastSyncedAt: Date | string | null;
+}
+
+function normSubOrNameKey(val?: string | null): string {
+  return String(val || '')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .trim()
+    .toLowerCase();
+}
+
+export function buildSyncedAzureEvaluations(params: {
+  syncedBudgets: SyncedAzureBudgetRow[];
+  manualAzureBudgets: StoredAccountBudget[];
+  subSpendMap: Map<string, number>;
+  rgSpendMap: Map<string, number>;
+  prevSubSpendMap?: Map<string, number>;
+  prevRgSpendMap?: Map<string, number>;
+  effectiveMonth: string;
+  ownerDirectory?: Map<string, AzureSubscriptionOwnerEntry>;
+  fallbackEmails?: string | string[] | null;
+  rbacExcludeEmails?: string | string[] | null;
+  now?: Date;
+}): EnrichedAccountBudget[] {
+  const now = params.now || new Date();
+  const activeManual = params.manualAzureBudgets.filter(
+    (b) => b.cloudProvider === 'azure' && b.isActive
+  );
+
+  const manualSubIds = new Set<string>();
+  const manualSubNames = new Set<string>();
+  for (const m of activeManual) {
+    const cleanId = normalizeSubscriptionId(m.accountId);
+    if (cleanId) manualSubIds.add(cleanId);
+    const nName = normSubOrNameKey(m.accountName);
+    if (nName) manualSubNames.add(nName);
+    const nIdAsName = normSubOrNameKey(m.accountId);
+    if (nIdAsName) manualSubNames.add(nIdAsName);
+  }
+
+  const results: EnrichedAccountBudget[] = [];
+
+  for (const b of params.syncedBudgets) {
+    const endDateObj = b.endDate ? new Date(b.endDate) : null;
+    if (
+      !isActiveBudget(
+        {
+          status: b.status,
+          amount: b.amount,
+          category: b.category,
+          endDate: endDateObj,
+        },
+        now
+      )
+    ) {
+      continue;
+    }
+
+    const isRg =
+      String(b.scopeType || '').toUpperCase() === 'RESOURCE_GROUP' &&
+      Boolean(b.resourceGroup && b.resourceGroup.trim());
+    const cleanSubId = normalizeSubscriptionId(b.subscriptionId);
+    const normSubName = normSubOrNameKey(b.subscriptionName || b.subscriptionId);
+
+    // Avoid duplicate alerts on subscription-scoped budgets when an active manual budget covers that subscription
+    if (!isRg) {
+      const coveredByManual =
+        (cleanSubId && manualSubIds.has(cleanSubId)) ||
+        (normSubName && manualSubNames.has(normSubName));
+      if (coveredByManual) {
+        continue;
+      }
+    }
+
+    const budgetCurrency: 'USD' | 'INR' =
+      String(b.currency || 'INR').trim().toUpperCase() === 'USD' ? 'USD' : 'INR';
+    const syncMonth = b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString().slice(0, 7) : '';
+    const useAzureCurrentSpend =
+      Boolean(params.effectiveMonth) &&
+      syncMonth === params.effectiveMonth &&
+      b.azureCurrentSpend !== null &&
+      b.azureCurrentSpend !== undefined;
+
+    let currentSpend = 0;
+    let effectiveLimit = 0;
+
+    if (useAzureCurrentSpend) {
+      currentSpend = round2(Number(b.azureCurrentSpend));
+      effectiveLimit = round2(Number(b.amount || 0));
+    } else {
+      const rawFocusSpend = resolveBudgetSpend(
+        {
+          subscriptionId: b.subscriptionId,
+          subscriptionName: b.subscriptionName,
+          scopeType: isRg ? 'RESOURCE_GROUP' : 'SUBSCRIPTION',
+          resourceGroup: isRg ? b.resourceGroup : null,
+          azureCurrentSpend: b.azureCurrentSpend,
+          lastSyncedAt: b.lastSyncedAt,
+        },
+        {
+          effectiveMonth: params.effectiveMonth,
+          subSpendMap: params.subSpendMap,
+          rgSpendMap: params.rgSpendMap,
+        }
+      );
+      currentSpend =
+        budgetCurrency === 'INR'
+          ? round2(rawFocusSpend)
+          : convertAmountToTargetCurrency(rawFocusSpend, 'INR', budgetCurrency);
+      effectiveLimit = round2(normalizeMonthlyBudgetLimit(Number(b.amount || 0), b.timeGrain));
+    }
+
+    if (effectiveLimit <= 0) continue;
+
+    let prevRawSpend = 0;
+    if (isRg && b.resourceGroup && params.prevRgSpendMap) {
+      const rgLower = normSubOrNameKey(b.resourceGroup);
+      prevRawSpend =
+        params.prevRgSpendMap.get(`${normSubName}|${rgLower}`) ??
+        params.prevRgSpendMap.get(`${cleanSubId}|${rgLower}`) ??
+        0;
+    } else if (!isRg && params.prevSubSpendMap) {
+      prevRawSpend =
+        params.prevSubSpendMap.get(cleanSubId) ??
+        params.prevSubSpendMap.get(normSubName) ??
+        0;
+    }
+    const previousSpend =
+      budgetCurrency === 'INR'
+        ? round2(prevRawSpend)
+        : convertAmountToTargetCurrency(prevRawSpend, 'INR', budgetCurrency);
+    const momChangePercent =
+      previousSpend > 0
+        ? Number((((currentSpend - previousSpend) / previousSpend) * 100).toFixed(1))
+        : 0;
+
+    const resolution = resolveAzureAlertRecipients({
+      subscriptionId: b.subscriptionId,
+      subscriptionName: b.subscriptionName,
+      resourceGroup: isRg ? b.resourceGroup : null,
+      budgetContactEmails: b.contactEmails,
+      manualAzureBudgets: activeManual,
+      ownerDirectory: params.ownerDirectory,
+      fallbackEmails: params.fallbackEmails,
+      rbacExcludeEmails: params.rbacExcludeEmails,
+    });
+
+    const evaluation = computeBudgetEvaluation(currentSpend, effectiveLimit);
+    const subDisplayName = b.subscriptionName?.trim() || b.subscriptionId;
+
+    results.push({
+      id: b.id,
+      cloudProvider: 'azure',
+      accountId: b.subscriptionId,
+      accountName: subDisplayName,
+      parentAccountId: 'azure-root',
+      monthlyBudget: effectiveLimit,
+      billingCurrency: budgetCurrency,
+      alertEmail: resolution.recipients.join(', '),
+      alertEmails: resolution.recipients,
+      contactName: resolution.contactName,
+      isActive: true,
+      lastNotifiedThreshold: (b.lastNotifiedThreshold || null) as AccountBudgetThreshold | null,
+      lastNotifiedMonth: b.lastNotifiedMonth || null,
+      lastNotifiedAt: b.lastNotifiedAt ? new Date(b.lastNotifiedAt).toISOString() : null,
+      lastManualEmailAt: null,
+      createdAt: b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString() : now.toISOString(),
+      updatedAt: b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString() : now.toISOString(),
+      ...evaluation,
+      currentSpend,
+      previousSpend,
+      momChangePercent,
+      evaluationMonth: params.effectiveMonth,
+      topCostDriver: currentSpend === 0 ? 'No usage recorded' : 'Azure Infrastructure',
+      topServices: [],
+      nativeCurrency: budgetCurrency,
+      budgetSource: 'azure_arm',
+      budgetName: b.budgetName || 'Default Budget',
+      scopeType: isRg ? 'RESOURCE_GROUP' : 'SUBSCRIPTION',
+      resourceGroup: isRg ? b.resourceGroup : null,
+      timeGrain: b.timeGrain || 'Monthly',
+      usedFallbackEmail: resolution.usedFallback,
+      recipientSources: resolution.sourcesUsed,
+    });
+  }
+
+  return results.sort((a, b) => b.percentUsed - a.percentUsed);
+}
+
+async function loadAzureSyncedBudgetEvaluationContext(targetMonth?: string): Promise<{
+  syncedBudgets: SyncedAzureBudgetRow[];
+  subSpendMap: Map<string, number>;
+  rgSpendMap: Map<string, number>;
+  prevSubSpendMap: Map<string, number>;
+  prevRgSpendMap: Map<string, number>;
+  effectiveMonth: string;
+}> {
+  const empty = {
+    syncedBudgets: [] as SyncedAzureBudgetRow[],
+    subSpendMap: new Map<string, number>(),
+    rgSpendMap: new Map<string, number>(),
+    prevSubSpendMap: new Map<string, number>(),
+    prevRgSpendMap: new Map<string, number>(),
+    effectiveMonth: targetMonth || new Date().toISOString().slice(0, 7),
+  };
+
+  if (!prisma) return empty;
+
+  try {
+    await ensureAlertTablesExist(prisma);
+    const rawBudgets: any[] = await prisma.$queryRaw`
+      SELECT
+        [id],
+        [subscription_id],
+        [subscription_name],
+        [budget_name],
+        [budget_resource_id],
+        [scope_type],
+        [resource_group],
+        [category],
+        [amount],
+        [azure_current_spend],
+        [azure_forecast_spend],
+        [currency],
+        [time_grain],
+        [end_date],
+        [contact_emails],
+        [status],
+        [last_notified_threshold],
+        [last_notified_month],
+        [last_notified_at],
+        [last_synced_at]
+      FROM [dbo].[azure_subscription_budgets]
+      WHERE [status] = 'BUDGETED'
+    `;
+
+    const syncedBudgets: SyncedAzureBudgetRow[] = rawBudgets.map((r) => ({
+      id: Number(r.id),
+      subscriptionId: String(r.subscription_id || ''),
+      subscriptionName: r.subscription_name ?? null,
+      budgetName: r.budget_name ?? null,
+      budgetResourceId: String(r.budget_resource_id || ''),
+      scopeType: r.scope_type ?? 'SUBSCRIPTION',
+      resourceGroup: r.resource_group ?? null,
+      category: r.category ?? 'Cost',
+      amount: r.amount ?? null,
+      azureCurrentSpend: r.azure_current_spend ?? null,
+      azureForecastSpend: r.azure_forecast_spend ?? null,
+      currency: r.currency ?? 'INR',
+      timeGrain: r.time_grain ?? 'Monthly',
+      endDate: r.end_date ?? null,
+      contactEmails: r.contact_emails ?? null,
+      status: String(r.status || 'BUDGETED'),
+      lastNotifiedThreshold: r.last_notified_threshold ?? null,
+      lastNotifiedMonth: r.last_notified_month ?? null,
+      lastNotifiedAt: r.last_notified_at ?? null,
+      lastSyncedAt: r.last_synced_at ?? null,
+    }));
+
+    let latestRun = await prisma.azureReportRun.findFirst({
+      where: { status: 'success' },
+      orderBy: { id: 'desc' },
+    });
+    if (!latestRun) {
+      latestRun = await prisma.azureReportRun.findFirst({ orderBy: { id: 'desc' } });
+    }
+
+    const subSpendMap = new Map<string, number>();
+    const rgSpendMap = new Map<string, number>();
+    const prevSubSpendMap = new Map<string, number>();
+    const prevRgSpendMap = new Map<string, number>();
+    let effectiveMonth = targetMonth && /^\d{4}-\d{2}$/.test(targetMonth) ? targetMonth : '';
+
+    if (latestRun) {
+      const [subRecords, rgRecords] = await Promise.all([
+        prisma.azureReportBySubscription.findMany({ where: { reportRunId: latestRun.id } }),
+        prisma.azureReportByResourceGroup.findMany({ where: { reportRunId: latestRun.id } }),
+      ]);
+
+      if (!effectiveMonth) {
+        const months = [...new Set(subRecords.map((r) => r.month).filter(Boolean))].sort();
+        effectiveMonth = months[months.length - 1] || new Date().toISOString().slice(0, 7);
+      }
+      const prevMonth = getPreviousMonth(effectiveMonth);
+
+      for (const s of subRecords) {
+        const k = normSubOrNameKey(s.subscription);
+        if (s.month === effectiveMonth) {
+          subSpendMap.set(k, (subSpendMap.get(k) || 0) + Number(s.cost || 0));
+        } else if (prevMonth && s.month === prevMonth) {
+          prevSubSpendMap.set(k, (prevSubSpendMap.get(k) || 0) + Number(s.cost || 0));
+        }
+      }
+
+      for (const r of rgRecords) {
+        const k = `${normSubOrNameKey(r.subscription)}|${normSubOrNameKey(r.resourceGroup)}`;
+        if (r.month === effectiveMonth) {
+          rgSpendMap.set(k, (rgSpendMap.get(k) || 0) + Number(r.cost || 0));
+        } else if (prevMonth && r.month === prevMonth) {
+          prevRgSpendMap.set(k, (prevRgSpendMap.get(k) || 0) + Number(r.cost || 0));
+        }
+      }
+    } else if (!effectiveMonth) {
+      effectiveMonth = new Date().toISOString().slice(0, 7);
+    }
+
+    return {
+      syncedBudgets,
+      subSpendMap,
+      rgSpendMap,
+      prevSubSpendMap,
+      prevRgSpendMap,
+      effectiveMonth,
+    };
+  } catch (err: any) {
+    console.warn('[AccountBudgetService] Failed loading synced Azure budgets:', err?.message || err);
+    return empty;
+  }
+}
+
+export async function markAzureSyncedBudgetNotified(
+  id: number,
+  threshold: AccountBudgetThreshold,
+  month: string
+): Promise<void> {
+  if (!prisma) return;
+  try {
+    await ensureAlertTablesExist(prisma);
+    await prisma.$executeRaw`
+      UPDATE [dbo].[azure_subscription_budgets]
+      SET
+        [last_notified_threshold] = ${threshold},
+        [last_notified_month] = ${month},
+        [last_notified_at] = SYSUTCDATETIME()
+      WHERE [id] = ${id}
+    `;
+  } catch (err: any) {
+    console.warn('[AccountBudgetService] DB markAzureSyncedBudgetNotified failed:', err?.message || err);
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1583,9 +1981,19 @@ export function buildAccountBudgetEmailContent(
       ? 'OVER BUDGET'
       : item.thresholdCrossed || `${item.percentUsed.toFixed(1)}%`;
 
+  const isAzureArm = item.budgetSource === 'azure_arm';
+  const scopeLabel =
+    item.scopeType === 'RESOURCE_GROUP' && item.resourceGroup
+      ? `RG: ${item.resourceGroup}`
+      : 'Subscription';
+
   const subject =
     mode === 'threshold'
-      ? `[BUDGET ALERT - ${thresholdLabel}] ${providerMeta.label} Account "${item.accountName}" at ${item.percentUsed.toFixed(1)}% of Monthly Budget`
+      ? isAzureArm
+        ? `[BUDGET ALERT - ${thresholdLabel}] Azure Budget "${item.budgetName || 'Azure Budget'}"${
+            item.resourceGroup ? ` (RG: ${item.resourceGroup})` : ''
+          } (${item.accountName}) at ${item.percentUsed.toFixed(1)}%`
+        : `[BUDGET ALERT - ${thresholdLabel}] ${providerMeta.label} Account "${item.accountName}" at ${item.percentUsed.toFixed(1)}% of Monthly Budget`
       : `[USAGE DETAILS] ${providerMeta.label} Account "${item.accountName}" — Spend & Budget Report (${item.evaluationMonth})`;
 
   const recipientGreeting = item.contactName?.trim()
@@ -1594,8 +2002,17 @@ export function buildAccountBudgetEmailContent(
 
   const introLine =
     mode === 'threshold'
-      ? `The ${providerMeta.label} account <strong>${escapeHtml(item.accountName)}</strong> has crossed the <strong>${escapeHtml(thresholdLabel)}</strong> monthly budget threshold.`
+      ? isAzureArm
+        ? `The Azure ARM budget <strong>${escapeHtml(item.budgetName || 'Azure Budget')}</strong>${
+            item.resourceGroup ? ` (Resource Group: <strong>${escapeHtml(item.resourceGroup)}</strong>)` : ''
+          } on subscription <strong>${escapeHtml(item.accountName)}</strong> has crossed the <strong>${escapeHtml(thresholdLabel)}</strong> threshold.`
+        : `The ${providerMeta.label} account <strong>${escapeHtml(item.accountName)}</strong> has crossed the <strong>${escapeHtml(thresholdLabel)}</strong> monthly budget threshold.`
       : `Here is the latest cloud cost &amp; budget usage report for ${providerMeta.label} account <strong>${escapeHtml(item.accountName)}</strong> for billing period <strong>${escapeHtml(item.evaluationMonth)}</strong>.`;
+
+  const fallbackBannerHtml = item.usedFallbackEmail ? AZURE_FALLBACK_ROUTING_BANNER_HTML : '';
+  const budgetCardLabel = isAzureArm
+    ? `Azure ARM Budget (${escapeHtml(item.timeGrain || 'Monthly')})`
+    : 'Manual Monthly Budget';
 
   const projectedEom = getProjectedMonthEnd(currentSpend, item.evaluationMonth);
   const momDelta = round2(currentSpend - previousSpend);
@@ -1656,6 +2073,7 @@ export function buildAccountBudgetEmailContent(
     </div>
 
     <div style="padding:24px;">
+      ${fallbackBannerHtml}
       <p style="margin:0 0 10px;font-size:14px;font-weight:600;color:#0f172a;">${recipientGreeting}</p>
       <p style="margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#334155;">${introLine}</p>
 
@@ -1667,7 +2085,7 @@ export function buildAccountBudgetEmailContent(
             <div style="font-size:11px;color:#64748b;margin-top:3px;">Prior Month: ${escapeHtml(formatCurrency(previousSpend, currency))} (${momSign}${item.momChangePercent}% MoM)</div>
           </td>
           <td style="padding:14px 16px;width:50%;">
-            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:700;">Manual Monthly Budget</div>
+            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:700;">${budgetCardLabel}</div>
             <div style="font-size:22px;font-weight:800;color:${hasLimit ? thresholdMeta.accentColor : '#475569'};margin-top:4px;">${hasLimit ? escapeHtml(formatCurrency(monthlyBudget, currency)) : 'Not Configured'}</div>
             <div style="font-size:11px;color:#64748b;margin-top:3px;">${
               hasLimit
@@ -1705,6 +2123,18 @@ export function buildAccountBudgetEmailContent(
           <td style="padding:8px 10px;color:#64748b;width:45%;">Cloud Provider</td>
           <td style="padding:8px 10px;font-weight:600;">${providerMeta.label}${item.parentAccountId ? ` (${escapeHtml(item.parentAccountId)})` : ''}</td>
         </tr>
+        ${
+          isAzureArm
+            ? `<tr style="border-bottom:1px solid #f1f5f9;">
+          <td style="padding:8px 10px;color:#64748b;">Azure Budget Name</td>
+          <td style="padding:8px 10px;font-weight:600;">${escapeHtml(item.budgetName || 'Default Budget')}</td>
+        </tr>
+        <tr style="border-bottom:1px solid #f1f5f9;">
+          <td style="padding:8px 10px;color:#64748b;">Budget Scope</td>
+          <td style="padding:8px 10px;font-weight:600;">${escapeHtml(scopeLabel)} &bull; ${escapeHtml(item.timeGrain || 'Monthly')}</td>
+        </tr>`
+            : ''
+        }
         <tr style="border-bottom:1px solid #f1f5f9;">
           <td style="padding:8px 10px;color:#64748b;">Primary Cost Driver</td>
           <td style="padding:8px 10px;font-weight:600;">${escapeHtml(item.topCostDriver)}</td>
@@ -1749,12 +2179,14 @@ export function buildAccountBudgetEmailContent(
   const text = [
     subject,
     `Account: ${item.accountName} (${item.accountId})`,
+    isAzureArm ? `Azure Budget: ${item.budgetName || 'Default Budget'} (${scopeLabel}, ${item.timeGrain || 'Monthly'})` : '',
     `Cloud: ${providerMeta.label} | Billing Month: ${item.evaluationMonth}`,
     `Current Spend: ${formatCurrency(currentSpend, currency)}`,
-    hasLimit ? `Monthly Budget: ${formatCurrency(monthlyBudget, currency)} (${item.percentUsed.toFixed(1)}%)` : '',
+    hasLimit ? `${isAzureArm ? 'Azure ARM Budget' : 'Monthly Budget'}: ${formatCurrency(monthlyBudget, currency)} (${item.percentUsed.toFixed(1)}%)` : '',
     `Prior Spend: ${formatCurrency(previousSpend, currency)} (${momSign}${item.momChangePercent}% MoM)`,
     `Primary Cost Driver: ${item.topCostDriver}`,
     `Concerned Person: ${item.contactName || 'N/A'} <${item.alertEmail}>`,
+    item.usedFallbackEmail ? AZURE_FALLBACK_ROUTING_BANNER_TEXT : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1974,7 +2406,8 @@ export async function deliverHtmlEmail(options: {
 export async function sendAccountUsageEmail(
   item: EnrichedAccountBudget,
   mode: 'threshold' | 'instant',
-  overrideEmail?: string | string[]
+  overrideEmail?: string | string[],
+  options?: { cc?: string[]; dryRun?: boolean }
 ): Promise<EmailDeliveryResult> {
   const overrideList = overrideEmail ? normalizeEmailList(overrideEmail) : [];
   const recipients = overrideList.length > 0 ? overrideList : normalizeEmailList(item.alertEmails?.length ? item.alertEmails : item.alertEmail);
@@ -1984,125 +2417,249 @@ export async function sendAccountUsageEmail(
 
   const resolvedItem = await resolveAccountSpecificTopServices(item);
   const { subject, html, text } = buildAccountBudgetEmailContent(resolvedItem, mode);
-  const safeId = item.accountId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  const safeId = item.accountId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  const cc =
+    options?.cc !== undefined
+      ? options.cc
+      : mode === 'threshold'
+      ? resolveGlobalAlertCcEmails()
+      : [];
 
   return deliverHtmlEmail({
     recipients,
+    cc,
     subject,
     html,
     text,
-    previewFilename: `account-budget-${mode}-${item.cloudProvider}-${safeId}-${Date.now()}.html`,
+    dryRun: options?.dryRun,
+    previewFilename: `account-budget-${mode}-${item.cloudProvider}-${item.budgetSource || 'manual'}-${item.id}-${safeId}-${Date.now()}.html`,
     auditCategory: mode === 'threshold' ? 'budget-threshold' : 'budget-instant',
     auditSource: 'accountBudgetService',
   });
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Batch Threshold Evaluation Across All 3 Clouds
+// Batch Threshold Evaluation Across All 3 Clouds (Manual + Synced Azure ARM)
 // ────────────────────────────────────────────────────────────────────────────
+
+export interface BudgetEvaluationSummaryItem {
+  budgetId: number;
+  budgetSource: 'manual' | 'azure_arm';
+  budgetName: string | null;
+  scopeLabel: string;
+  cloudProvider: CloudProvider;
+  accountId: string;
+  accountName: string;
+  percentUsed: number;
+  thresholdCrossed: AccountBudgetThreshold | null;
+  recipients: string[];
+  recipientSources: string[];
+  usedFallback: boolean;
+  wouldTrigger: boolean;
+  emailResult?: EmailDeliveryResult;
+}
 
 export async function evaluateAndNotifyAllAccountBudgets(options?: {
   provider?: string;
   month?: string;
+  dryRun?: boolean;
 }): Promise<{
   evaluatedCount: number;
   breachedCount: number;
   triggeredCount: number;
   sentCount: number;
   failedCount: number;
-  results: Array<{
-    budgetId: number;
-    cloudProvider: CloudProvider;
-    accountId: string;
-    accountName: string;
-    percentUsed: number;
-    thresholdCrossed: AccountBudgetThreshold | null;
-    emailResult?: EmailDeliveryResult;
-  }>;
+  ccEmails: string[];
+  results: BudgetEvaluationSummaryItem[];
+  evaluations: BudgetEvaluationSummaryItem[];
 }> {
-  const enriched = await getEnrichedBudgets(options?.provider || 'all', options?.month);
-  const active = enriched.filter((b) => b.isActive);
+  const provider = (options?.provider || 'all').toLowerCase();
+  const dryRun = Boolean(options?.dryRun);
+  const includeAzureSynced = provider === 'all' || provider === 'azure';
+
+  const enrichedManual = await getEnrichedBudgets(provider, options?.month);
+  const activeManual = enrichedManual
+    .filter((b) => b.isActive)
+    .map((b) => ({
+      ...b,
+      budgetSource: 'manual' as const,
+      budgetName: b.budgetName ?? null,
+      scopeType: 'SUBSCRIPTION' as const,
+      resourceGroup: null,
+      timeGrain: 'Monthly',
+    }));
+
+  let syncedAzureCandidates: EnrichedAccountBudget[] = [];
+  if (includeAzureSynced) {
+    const [azureCtx, ownerDirectory] = await Promise.all([
+      loadAzureSyncedBudgetEvaluationContext(options?.month),
+      getAzureSubscriptionOwnerDirectory().catch((err: any) => {
+        console.warn('[AccountBudgetService] Owner directory lookup skipped:', err?.message || err);
+        return new Map<string, AzureSubscriptionOwnerEntry>();
+      }),
+    ]);
+    const fallbackEmails = resolveAzureFallbackEmails();
+    const activeManualAzure = activeManual.filter((b) => b.cloudProvider === 'azure');
+
+    // Enrich manual Azure budgets via the shared waterfall (unioning Manual + Azure ARM contacts + Owner Tags)
+    for (const m of activeManualAzure) {
+      const resolution = resolveAzureAlertRecipients({
+        subscriptionId: m.accountId,
+        subscriptionName: m.accountName,
+        manualAzureBudgets: [m],
+        syncedAzureBudgets: azureCtx.syncedBudgets,
+        ownerDirectory,
+        fallbackEmails,
+      });
+      if (resolution.recipients.length > 0) {
+        m.alertEmails = resolution.recipients;
+        m.alertEmail = resolution.recipients.join(', ');
+      }
+      if (!m.contactName && resolution.contactName) {
+        m.contactName = resolution.contactName;
+      }
+      m.usedFallbackEmail = resolution.usedFallback;
+      m.recipientSources = resolution.sourcesUsed.length > 0 ? resolution.sourcesUsed : ['manual_budget'];
+    }
+
+    syncedAzureCandidates = buildSyncedAzureEvaluations({
+      syncedBudgets: azureCtx.syncedBudgets,
+      manualAzureBudgets: activeManualAzure,
+      subSpendMap: azureCtx.subSpendMap,
+      rgSpendMap: azureCtx.rgSpendMap,
+      prevSubSpendMap: azureCtx.prevSubSpendMap,
+      prevRgSpendMap: azureCtx.prevRgSpendMap,
+      effectiveMonth: azureCtx.effectiveMonth,
+      ownerDirectory,
+      fallbackEmails,
+    });
+  }
+
+  const allCandidates = [...activeManual, ...syncedAzureCandidates].sort(
+    (a, b) => b.percentUsed - a.percentUsed
+  );
+  const ccEmails = resolveGlobalAlertCcEmails();
 
   let breachedCount = 0;
   let triggeredCount = 0;
   let sentCount = 0;
   let failedCount = 0;
-  const results: Array<{
-    budgetId: number;
-    cloudProvider: CloudProvider;
-    accountId: string;
-    accountName: string;
-    percentUsed: number;
-    thresholdCrossed: AccountBudgetThreshold | null;
-    emailResult?: EmailDeliveryResult;
-  }> = [];
+  const results: BudgetEvaluationSummaryItem[] = [];
+  const evaluations: BudgetEvaluationSummaryItem[] = [];
 
-  for (const item of active) {
+  for (let item of allCandidates) {
     if (item.thresholdCrossed) breachedCount++;
 
-    if (
-      shouldSendThresholdAlert(
-        item.thresholdCrossed,
-        item.evaluationMonth,
-        item.lastNotifiedThreshold,
-        item.lastNotifiedMonth
-      )
-    ) {
-      try {
-        const emailResult = await sendAccountUsageEmail(item, 'threshold');
-        if (emailResult.sent) {
-          sentCount++;
-          if (item.thresholdCrossed) {
+    const budgetSource: 'manual' | 'azure_arm' = item.budgetSource || 'manual';
+    const scopeLabel =
+      item.scopeType === 'RESOURCE_GROUP' && item.resourceGroup
+        ? `RG: ${item.resourceGroup}`
+        : 'Subscription';
+    const recipients = normalizeEmailList(
+      item.alertEmails?.length ? item.alertEmails : item.alertEmail
+    );
+    const recipientSources = item.recipientSources || (recipients.length > 0 ? ['manual_budget'] : []);
+    const usedFallback = Boolean(item.usedFallbackEmail);
+
+    const willTrigger = shouldSendThresholdAlert(
+      item.thresholdCrossed,
+      item.evaluationMonth,
+      item.lastNotifiedThreshold,
+      item.lastNotifiedMonth
+    );
+
+    const baseSummary: BudgetEvaluationSummaryItem = {
+      budgetId: item.id,
+      budgetSource,
+      budgetName: item.budgetName ?? null,
+      scopeLabel,
+      cloudProvider: item.cloudProvider,
+      accountId: item.accountId,
+      accountName: item.accountName,
+      percentUsed: item.percentUsed,
+      thresholdCrossed: item.thresholdCrossed,
+      recipients,
+      recipientSources,
+      usedFallback,
+      wouldTrigger: willTrigger,
+    };
+
+    if (!willTrigger) {
+      evaluations.push(baseSummary);
+      continue;
+    }
+
+    if (recipients.length === 0) {
+      console.warn(
+        `[AccountBudgetService] Skipping threshold alert for ${item.cloudProvider}:${item.accountName} (${scopeLabel}) — no valid recipient emails resolved.`
+      );
+      evaluations.push({ ...baseSummary, wouldTrigger: false });
+      continue;
+    }
+
+    triggeredCount++;
+
+    if (dryRun) {
+      const dryItem: BudgetEvaluationSummaryItem = { ...baseSummary, wouldTrigger: true };
+      evaluations.push(dryItem);
+      results.push(dryItem);
+      continue;
+    }
+
+    try {
+      if (budgetSource === 'azure_arm' && item.topServices.length === 0 && item.currentSpend > 0) {
+        item = await resolveAccountSpecificTopServices(item);
+      }
+
+      const emailResult = await sendAccountUsageEmail(item, 'threshold', undefined, { cc: ccEmails });
+      if (emailResult.sent) {
+        sentCount++;
+        if (item.thresholdCrossed) {
+          if (budgetSource === 'azure_arm') {
+            await markAzureSyncedBudgetNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
+          } else {
             await markThresholdNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
           }
-        } else {
-          failedCount++;
         }
-        triggeredCount++;
-        results.push({
-          budgetId: item.id,
-          cloudProvider: item.cloudProvider,
-          accountId: item.accountId,
-          accountName: item.accountName,
-          percentUsed: item.percentUsed,
-          thresholdCrossed: item.thresholdCrossed,
-          emailResult,
-        });
-      } catch (err: any) {
-        const errMsg = err?.message || String(err);
-        console.error(
-          `[AccountBudgetService] Failed sending threshold email for ${item.cloudProvider}:${item.accountId}:`,
-          errMsg
-        );
-        triggeredCount++;
+      } else {
         failedCount++;
-        results.push({
-          budgetId: item.id,
-          cloudProvider: item.cloudProvider,
-          accountId: item.accountId,
-          accountName: item.accountName,
-          percentUsed: item.percentUsed,
-          thresholdCrossed: item.thresholdCrossed,
-          emailResult: {
-            sent: false,
-            previewed: false,
-            transport: 'preview',
-            recipients: normalizeEmailList(item.alertEmails?.length ? item.alertEmails : item.alertEmail),
-            subject: '',
-            previewPath: '',
-            error: errMsg,
-          },
-        });
       }
+
+      const doneItem: BudgetEvaluationSummaryItem = { ...baseSummary, emailResult };
+      evaluations.push(doneItem);
+      results.push(doneItem);
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      console.error(
+        `[AccountBudgetService] Failed sending threshold email for ${item.cloudProvider}:${item.accountId}:`,
+        errMsg
+      );
+      failedCount++;
+      const errItem: BudgetEvaluationSummaryItem = {
+        ...baseSummary,
+        emailResult: {
+          sent: false,
+          previewed: false,
+          transport: 'preview',
+          recipients,
+          subject: '',
+          previewPath: '',
+          error: errMsg,
+        },
+      };
+      evaluations.push(errItem);
+      results.push(errItem);
     }
   }
 
   return {
-    evaluatedCount: active.length,
+    evaluatedCount: allCandidates.length,
     breachedCount,
     triggeredCount,
     sentCount,
     failedCount,
+    ccEmails,
     results,
+    evaluations,
   };
 }

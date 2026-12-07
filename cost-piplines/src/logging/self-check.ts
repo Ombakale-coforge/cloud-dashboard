@@ -141,7 +141,7 @@ async function main() {
     assert.strictEqual(healthyDigest.healthStatus, 'ALL HEALTHY');
     assert.strictEqual(healthyDigest.summary.appEmailsTotal, 2, 'ops-log-digest must be excluded from app email counts');
     assert.strictEqual(healthyDigest.summary.appEmailsSent, 2);
-    assert.strictEqual(healthyDigest.attachments.length, 3);
+    assert.strictEqual(healthyDigest.attachments.length, EXPECTED_DAILY_JOBS.length);
 
     const warnRuns = healthyRuns.map((r, idx) => (idx === 0 ? { ...r, warnCount: 2 } : r));
     const warnDigest = buildDailyLogDigest({
@@ -156,7 +156,7 @@ async function main() {
 
     // Action required: (a) missing expected job
     const missingJobDigest = buildDailyLogDigest({
-      runs: healthyRuns.slice(0, 2),
+      runs: healthyRuns.slice(0, EXPECTED_DAILY_JOBS.length - 1),
       emails: windowData.emails,
       windowStart: baseWindowStart,
       windowEnd: baseWindowEnd,

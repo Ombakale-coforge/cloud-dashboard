@@ -40,7 +40,7 @@ async function main() {
     id: string,
     label: string,
     fn: () => Promise<string | void>
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const start = Date.now();
     try {
       const detail = await fn();
@@ -51,6 +51,7 @@ async function main() {
         durationSec: ((Date.now() - start) / 1000).toFixed(1),
         ...(detail ? { detail } : {}),
       });
+      return true;
     } catch (err: any) {
       const msg = err?.message || String(err);
       steps.push({
@@ -60,7 +61,9 @@ async function main() {
         durationSec: ((Date.now() - start) / 1000).toFixed(1),
         detail: msg.split('\n')[0],
       });
-      throw err;
+      exitCode = 1;
+      console.error(`❌ [Cron Job] Step "${label}" failed (continuing remaining steps): ${msg}`);
+      return false;
     }
   };
 
@@ -83,14 +86,14 @@ async function main() {
       runScript('src/generate_azure_manager_report_pdf.ts')
     );
 
-    // 4. Dispatch Email with all three reports embedded & attached (AWS -> GCP -> Azure)
+    // 4. Dispatch Email with all available reports embedded & attached (AWS -> GCP -> Azure)
     console.log('\n[4/5] Sending email to managers with embedded & attached reports (AWS -> GCP -> Azure)...');
     await execStep('send-manager-email', 'Send Consolidated Manager Report Email', () =>
       runScript('src/send_manager_report_email.ts', ['--cached'])
     );
 
-    // 5. Evaluate manual multi-cloud account budgets (50%, 75%, 100%, >100%)
-    console.log('\n[5/5] Evaluating multi-cloud manual account budgets across AWS, Azure, and GCP...');
+    // 5. Evaluate manual + synced Azure ARM account budgets (50%, 75%, 100%, >100%)
+    console.log('\n[5/5] Evaluating multi-cloud account budgets across AWS, Azure, and GCP...');
     await execStep('evaluate-account-budgets', 'Evaluate Multi-Cloud Account Budgets', async () => {
       const budgetEval = await evaluateAndNotifyAllAccountBudgets();
       const summary =
@@ -104,7 +107,11 @@ async function main() {
     });
 
     console.log('\n====================================================');
-    console.log('✅ Scheduled Manager Report Email Dispatch Completed Successfully!');
+    if (exitCode === 0) {
+      console.log('✅ Scheduled Manager Report Email Dispatch Completed Successfully!');
+    } else {
+      console.warn('⚠️ Scheduled Manager Report Email Dispatch Finished With Step Failure(s).');
+    }
     console.log('====================================================');
   } catch (err: any) {
     exitCode = 1;

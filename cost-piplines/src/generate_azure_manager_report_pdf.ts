@@ -113,7 +113,7 @@ async function fetchReportDataFromDb(): Promise<AzureReportData> {
     } catch {}
   }
 
-  const [momRows, budgets, subRecords, monthlyTotals, serviceRecords] = await Promise.all([
+  const [momRows, budgets, subRecords, monthlyTotals, serviceRecords, rgRecords] = await Promise.all([
     prisma.azureReportMomChange.findMany({
       where: { reportRunId },
       orderBy: { id: 'asc' },
@@ -128,6 +128,9 @@ async function fetchReportDataFromDb(): Promise<AzureReportData> {
       orderBy: { month: 'asc' },
     }),
     prisma.azureReportByService.findMany({
+      where: { reportRunId },
+    }),
+    prisma.azureReportByResourceGroup.findMany({
       where: { reportRunId },
     }),
   ]);
@@ -147,7 +150,7 @@ async function fetchReportDataFromDb(): Promise<AzureReportData> {
   const previousMonthSpend = Number(targetMom?.previousMonthCost || 0);
   const momPercentChange = Number(targetMom?.momPercentChange || 0);
 
-  // Map spend by subscription (normalized lowercase)
+  // Map spend by subscription and by (subscription, resourceGroup)
   const currentSubRecords = subRecords.filter((s) => s.month === reportMonth);
   const spendMap = new Map<string, number>();
   for (const s of currentSubRecords) {
@@ -156,77 +159,87 @@ async function fetchReportDataFromDb(): Promise<AzureReportData> {
     spendMap.set(key, (spendMap.get(key) || 0) + cost);
   }
 
-  // Evaluate Budgets: exclude expired, normalize to monthly, and roll up per subscriptionId
-  // ponytail: azure_subscription_budgets lacks RG/tag scope filters, so rolling up to the highest monthly-normalized active cap per subscription avoids multiplying whole-subscription spend across N sub-budgets.
-  const now = new Date();
-  const normalizeMonthlyLimit = (amount: number, timeGrain?: string | null) => {
-    const grain = (timeGrain || 'Monthly').trim().toLowerCase();
-    if (grain === 'annually' || grain === 'annual') return amount / 12;
-    if (grain === 'quarterly') return amount / 3;
-    return amount;
-  };
-
-  const rolledUpBySub = new Map<
-    string,
-    { subscriptionId: string; subscriptionName: string; budgetName: string; limit: number; count: number }
-  >();
-  for (const b of budgets) {
-    const rawLimit = Number(b.amount || 0);
-    const notExpired = !b.endDate || new Date(b.endDate) >= now;
-    if (b.status !== 'BUDGETED' || rawLimit <= 0 || !notExpired) continue;
-
-    const monthlyLimit = normalizeMonthlyLimit(rawLimit, b.timeGrain);
-    const subKey = b.subscriptionId.trim().toLowerCase();
-    const subName = b.subscriptionName || b.subscriptionId;
-    const existing = rolledUpBySub.get(subKey);
-    if (!existing) {
-      rolledUpBySub.set(subKey, {
-        subscriptionId: b.subscriptionId,
-        subscriptionName: subName,
-        budgetName: b.budgetName || 'Default Budget',
-        limit: monthlyLimit,
-        count: 1,
-      });
-    } else {
-      existing.count += 1;
-      if (b.subscriptionName && existing.subscriptionName === existing.subscriptionId) {
-        existing.subscriptionName = b.subscriptionName;
-      }
-      if (monthlyLimit > existing.limit) {
-        existing.limit = monthlyLimit;
-        existing.budgetName = b.budgetName || existing.budgetName;
-      }
-    }
+  const rgSpendMap = new Map<string, number>();
+  for (const r of rgRecords) {
+    if (r.month !== reportMonth) continue;
+    const key = `${r.subscription.trim().toLowerCase()}|${r.resourceGroup.trim().toLowerCase()}`;
+    rgSpendMap.set(key, (rgSpendMap.get(key) || 0) + Number(r.cost || 0));
   }
 
-  const rolledUpBudgets = Array.from(rolledUpBySub.values()).map((entry) => ({
-    ...entry,
-    budgetName: entry.count > 1 ? `${entry.budgetName} (+${entry.count - 1} more)` : entry.budgetName,
-    limit: Number(entry.limit.toFixed(2)),
-  }));
-
-  const totalBudget = Number(
-    rolledUpBudgets.reduce((sum, b) => sum + b.limit, 0).toFixed(2)
+  // Evaluate active Cost budgets against their exact scope (Subscription vs RG)
+  const now = new Date();
+  const activeBudgets = budgets.filter(
+    (b) =>
+      b.status === 'BUDGETED' &&
+      Number(b.amount || 0) > 0 &&
+      (!b.endDate || new Date(b.endDate) >= now) &&
+      (!b.category || b.category.toLowerCase() === 'cost')
   );
+
+  // Compute non-overlapping subscription-level total budget (prefer Monthly if sub has both Monthly & Annual)
+  const subCapsBySub = new Map<string, Array<{ amount: number; isMonthly: boolean }>>();
+  for (const b of activeBudgets) {
+    if (b.scopeType === 'RESOURCE_GROUP') continue;
+    const subKey = b.subscriptionId.trim().toLowerCase();
+    const list = subCapsBySub.get(subKey) || [];
+    list.push({
+      amount: Number(b.amount || 0),
+      isMonthly: (b.timeGrain || 'Monthly').trim().toLowerCase() === 'monthly',
+    });
+    subCapsBySub.set(subKey, list);
+  }
+  let totalBudgetRaw = 0;
+  for (const list of subCapsBySub.values()) {
+    const monthlyCaps = list.filter((x) => x.isMonthly).map((x) => x.amount);
+    totalBudgetRaw += monthlyCaps.length > 0 ? Math.max(...monthlyCaps) : Math.max(...list.map((x) => x.amount));
+  }
+  const totalBudget = Number(totalBudgetRaw.toFixed(2));
 
   const remainingBudget = Math.max(0, Number((totalBudget - currentMonthSpend).toFixed(2)));
   const netVariance = Number((totalBudget - currentMonthSpend).toFixed(2));
   const overallUtilizationPct =
     totalBudget > 0 ? Number(((currentMonthSpend / totalBudget) * 100).toFixed(1)) : 0;
 
-  const evaluatedBudgets: OverBudgetRow[] = rolledUpBudgets.map((b) => {
-    const limit = b.limit;
-    const subName = b.subscriptionName;
-    const actualSpend =
-      spendMap.get(subName.trim().toLowerCase()) ??
-      spendMap.get(b.subscriptionId.trim().toLowerCase()) ??
-      0;
+  const evaluatedBudgets: OverBudgetRow[] = activeBudgets.map((b) => {
+    const limit = Number(b.amount || 0);
+    const subName = b.subscriptionName || b.subscriptionId;
+    const isRg = b.scopeType === 'RESOURCE_GROUP' && Boolean(b.resourceGroup);
+    const syncMonth = b.lastSyncedAt ? new Date(b.lastSyncedAt).toISOString().slice(0, 7) : '';
+
+    let actualSpend = 0;
+    if (
+      syncMonth === reportMonth &&
+      b.azureCurrentSpend !== null &&
+      b.azureCurrentSpend !== undefined
+    ) {
+      actualSpend = Number(b.azureCurrentSpend);
+    } else if (isRg && b.resourceGroup) {
+      const rgLower = b.resourceGroup.trim().toLowerCase();
+      actualSpend =
+        rgSpendMap.get(`${subName.trim().toLowerCase()}|${rgLower}`) ??
+        rgSpendMap.get(`${b.subscriptionId.trim().toLowerCase()}|${rgLower}`) ??
+        0;
+    } else {
+      actualSpend =
+        spendMap.get(subName.trim().toLowerCase()) ??
+        spendMap.get(b.subscriptionId.trim().toLowerCase()) ??
+        0;
+    }
+
+    const tags: string[] = [];
+    if (isRg && b.resourceGroup) tags.push(`RG: ${b.resourceGroup}`);
+    if (b.timeGrain && b.timeGrain.trim().toLowerCase() !== 'monthly') tags.push(b.timeGrain);
+    const displayBudgetName =
+      tags.length > 0
+        ? `${b.budgetName || 'Default Budget'} [${tags.join(', ')}]`
+        : b.budgetName || 'Default Budget';
+
     const overSpend = Number((actualSpend - limit).toFixed(2));
     const utilizationPct = limit > 0 ? Number(((actualSpend / limit) * 100).toFixed(1)) : 0;
 
     return {
       rank: 0,
-      budgetName: b.budgetName,
+      budgetName: displayBudgetName,
       subscriptionName: subName,
       subscriptionId: b.subscriptionId,
       limit,
@@ -300,7 +313,7 @@ async function fetchReportDataFromDb(): Promise<AzureReportData> {
     remainingBudget,
     netVariance,
     overallUtilizationPct,
-    activeBudgetCount: rolledUpBudgets.length,
+    activeBudgetCount: activeBudgets.length,
     overBudgetCount: strictlyOver.length,
     totalOverSpend,
     last6MonthsSpend,

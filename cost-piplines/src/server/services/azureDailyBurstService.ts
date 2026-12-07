@@ -9,6 +9,16 @@ import {
   normalizeEmailList,
 } from './accountBudgetService.ts';
 import { convertAzureInrToUsd } from '../../utils/azureCurrency.ts';
+import {
+  AZURE_FALLBACK_ROUTING_BANNER_HTML,
+  AZURE_FALLBACK_ROUTING_BANNER_TEXT,
+  getAzureSubscriptionOwnerDirectory,
+  resolveAzureAlertRecipients,
+  resolveAzureFallbackEmails,
+  resolveGlobalAlertCcEmails,
+  type AzureBudgetContactRow,
+  type AzureSubscriptionOwnerEntry,
+} from './accountOwnershipService.ts';
 
 export interface ServiceUsageRow {
   subscriptionId: string;
@@ -57,6 +67,8 @@ export interface BurstRecipientResolution {
   recipients: string[];
   contactName: string | null;
   usedFallback: boolean;
+  source?: string;
+  sourcesUsed?: string[];
 }
 
 export interface BurstNotificationResult {
@@ -306,38 +318,30 @@ export function resolveBurstRecipients(
   subscriptionId: string,
   subscriptionName: string,
   azureBudgets: StoredAccountBudget[],
-  fallbackEmails: string[]
-): BurstRecipientResolution {
-  const cleanId = cleanSubscriptionId(subscriptionId);
-  const normName = normalizeName(subscriptionName);
-
-  const activeAzure = azureBudgets.filter(
-    (b) => b.cloudProvider === 'azure' && b.isActive
-  );
-
-  const matched =
-    activeAzure.find((b) => cleanSubscriptionId(b.accountId) === cleanId) ||
-    activeAzure.find((b) => normalizeName(b.accountName) === normName) ||
-    activeAzure.find((b) => normalizeName(b.accountId) === normName) ||
-    activeAzure.find((b) => cleanSubscriptionId(b.accountName) === cleanId);
-
-  if (matched) {
-    const ownerEmails = normalizeEmailList(
-      matched.alertEmails?.length ? matched.alertEmails : matched.alertEmail
-    );
-    if (ownerEmails.length > 0) {
-      return {
-        recipients: ownerEmails,
-        contactName: matched.contactName || null,
-        usedFallback: false,
-      };
-    }
+  fallbackEmails: string[],
+  extra?: {
+    syncedAzureBudgets?: AzureBudgetContactRow[];
+    ownerDirectory?: Map<string, AzureSubscriptionOwnerEntry>;
+    rbacExcludeEmails?: string | string[] | null;
   }
+): BurstRecipientResolution {
+  const manualAzure = azureBudgets.filter((b) => b.cloudProvider === 'azure' && b.isActive);
+  const res = resolveAzureAlertRecipients({
+    subscriptionId,
+    subscriptionName,
+    manualAzureBudgets: manualAzure,
+    syncedAzureBudgets: extra?.syncedAzureBudgets,
+    ownerDirectory: extra?.ownerDirectory,
+    fallbackEmails,
+    rbacExcludeEmails: extra?.rbacExcludeEmails,
+  });
 
   return {
-    recipients: normalizeEmailList(fallbackEmails),
-    contactName: null,
-    usedFallback: true,
+    recipients: res.recipients,
+    contactName: res.contactName,
+    usedFallback: res.usedFallback,
+    source: res.source,
+    sourcesUsed: res.sourcesUsed,
   };
 }
 
@@ -383,11 +387,7 @@ export function buildDailyBurstEmailContent(
           .join('')
       : `<tr><td colspan="4" style="padding:10px;color:#64748b;font-size:13px;">No individual service breakdown available.</td></tr>`;
 
-  const fallbackBanner = recipientInfo.usedFallback
-    ? `<div style="margin:0 0 16px;padding:10px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px;font-size:12px;color:#92400e;">
-         <strong>Fallback Routing:</strong> No active owner email was configured in <code>cloud_account_budgets</code> for this Azure subscription, so this alert was delivered to the fallback address.
-       </div>`
-    : '';
+  const fallbackBanner = recipientInfo.usedFallback ? AZURE_FALLBACK_ROUTING_BANNER_HTML : '';
 
   const html = `<!DOCTYPE html>
 <html>
@@ -461,7 +461,7 @@ export function buildDailyBurstEmailContent(
     `Previous Month (${burst.previousMonth}): ${prevMonthStr} (avg ${prevDailyAvgStr}/day)`,
     `Evaluation Day (${burst.evaluationDate}): ${currStr} (${pctStr} of ${burst.previousMonth})`,
     `Rule: >= ${burst.thresholdPercent}% of prev month (${thresholdAmtStr}) AND >= ${formatCurrency(minCostFloorUsd, cur)}`,
-    recipientInfo.usedFallback ? 'Note: Routed via fallback email (no owner mapped in cloud_account_budgets).' : '',
+    recipientInfo.usedFallback ? AZURE_FALLBACK_ROUTING_BANNER_TEXT : '',
     driversText ? `Top Drivers:\n${driversText}` : '',
   ]
     .filter(Boolean)
@@ -772,11 +772,27 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
   const evaluationDate = await resolveEvaluationDate(options?.date);
   const { previousMonth, daysInPreviousMonth } = getPreviousMonthInfo(evaluationDate);
 
-  const [dayRows, prevMonthRows, azureBudgets, alreadySent] = await Promise.all([
+  if (prisma) {
+    await ensureAlertTablesExist(prisma);
+  }
+
+  const [dayRows, prevMonthRows, azureBudgets, alreadySent, syncedAzureBudgets, ownerDirectory] = await Promise.all([
     loadEvaluationDayUsage(evaluationDate, usageOnly),
     loadPreviousMonthUsage(previousMonth, usageOnly),
     listRawBudgets('azure'),
     force ? Promise.resolve(new Set<string>()) : getAlreadySentSubscriptionIds(evaluationDate),
+    prisma
+      ? prisma.azureSubscriptionBudget
+          .findMany({ where: { status: 'BUDGETED' } })
+          .catch((err: any) => {
+            console.warn('[AzureDailyBurst] Could not query azure_subscription_budgets:', err?.message || err);
+            return [];
+          })
+      : Promise.resolve([]),
+    getAzureSubscriptionOwnerDirectory().catch((err: any) => {
+      console.warn('[AzureDailyBurst] Owner directory lookup skipped:', err?.message || err);
+      return new Map<string, AzureSubscriptionOwnerEntry>();
+    }),
   ]);
 
   const { subscriptionsEvaluated, bursts } = detectDailyBursts(dayRows, prevMonthRows, {
@@ -787,19 +803,8 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
     minCostFloorOverride: options?.minCostFloorOverride,
   });
 
-  const fallbackEmails = normalizeEmailList(
-    options?.fallbackEmail ||
-      process.env.AZURE_BURST_FALLBACK_EMAIL ||
-      process.env.BURST_ALERT_FALLBACK_EMAIL ||
-      process.env.ALERT_EMAIL_TO ||
-      ''
-  );
-  const ccEmails = normalizeEmailList(
-    options?.ccEmail ||
-      process.env.AZURE_BURST_CC_EMAIL ||
-      process.env.BURST_ALERT_CC_EMAIL ||
-      ''
-  );
+  const fallbackEmails = resolveAzureFallbackEmails(options?.fallbackEmail);
+  const ccEmails = resolveGlobalAlertCcEmails(options?.ccEmail);
 
   let emailsSent = 0;
   let skippedAlreadySent = 0;
@@ -813,7 +818,8 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
       burst.subscriptionId,
       burst.subscriptionName,
       azureBudgets,
-      fallbackEmails
+      fallbackEmails,
+      { syncedAzureBudgets, ownerDirectory }
     );
 
     if (!force && alreadySent.has(cleanId)) {

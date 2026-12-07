@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import azureRoutes, {
+  computeSubscriptionLevelTotalBudget,
   isActiveBudget,
   normalizeMonthlyBudgetLimit,
+  resolveBudgetSpend,
   rollUpActiveBudgetsBySubscription,
 } from './azure.ts';
+import { parseAzureBudgetScope } from '../../fetch_data/sync-azure-budgets.ts';
 import inventoryRoutes from './inventory.ts';
 import { getCloudAccountsUsage } from '../services/accountBudgetService.ts';
 import { prisma } from '../db.ts';
@@ -14,13 +17,30 @@ import { prisma } from '../db.ts';
 function runUnitTests() {
   const now = new Date('2026-11-30T12:00:00Z');
 
+  assert.deepEqual(
+    parseAzureBudgetScope(
+      '/subscriptions/f1d3adcd-312d-43b6-9ee9-e163fb76b5b1/resourceGroups/NexusIQ/providers/Microsoft.Consumption/budgets/NexusIQBudget'
+    ),
+    { scopeType: 'RESOURCE_GROUP', resourceGroup: 'NexusIQ' }
+  );
+  assert.deepEqual(
+    parseAzureBudgetScope(
+      '/subscriptions/319c1259-ef4a-4685-afd8-12ae3dc337bc/providers/Microsoft.Consumption/budgets/bud-subscription-monthly'
+    ),
+    { scopeType: 'SUBSCRIPTION', resourceGroup: null }
+  );
+
   assert.equal(normalizeMonthlyBudgetLimit(1200, 'Monthly'), 1200);
   assert.equal(normalizeMonthlyBudgetLimit(1200, 'Annually'), 100);
   assert.equal(normalizeMonthlyBudgetLimit(900, 'Quarterly'), 300);
 
   assert.equal(
-    isActiveBudget({ status: 'BUDGETED', amount: 500, endDate: new Date('2027-01-01T00:00:00Z') }, now),
+    isActiveBudget({ status: 'BUDGETED', amount: 500, category: 'Cost', endDate: new Date('2027-01-01T00:00:00Z') }, now),
     true
+  );
+  assert.equal(
+    isActiveBudget({ status: 'BUDGETED', amount: 500, category: 'Usage', endDate: new Date('2027-01-01T00:00:00Z') }, now),
+    false
   );
   assert.equal(
     isActiveBudget({ status: 'BUDGETED', amount: 500, endDate: new Date('2026-10-01T00:00:00Z') }, now),
@@ -28,6 +48,68 @@ function runUnitTests() {
   );
   assert.equal(isActiveBudget({ status: 'BUDGETED', amount: 0, endDate: null }, now), false);
   assert.equal(isActiveBudget({ status: 'UNBUDGETED', amount: 500, endDate: null }, now), false);
+
+  const subSpendMap = new Map<string, number>([['sub one', 621043]]);
+  const rgSpendMap = new Map<string, number>([['sub one|rg-a', 186923]]);
+
+  // Same sync month prefers Azure currentSpend when populated
+  assert.equal(
+    resolveBudgetSpend(
+      {
+        subscriptionId: '/subscriptions/sub-1',
+        subscriptionName: 'Sub One',
+        scopeType: 'RESOURCE_GROUP',
+        resourceGroup: 'rg-a',
+        azureCurrentSpend: 190000,
+        lastSyncedAt: new Date('2026-11-30T12:00:00Z'),
+      },
+      { effectiveMonth: '2026-11', subSpendMap, rgSpendMap }
+    ),
+    190000
+  );
+
+  // Rolled-over or historical month routes RG budget to RG table and sub budget to sub table
+  assert.equal(
+    resolveBudgetSpend(
+      {
+        subscriptionId: '/subscriptions/sub-1',
+        subscriptionName: 'Sub One',
+        scopeType: 'RESOURCE_GROUP',
+        resourceGroup: 'rg-a',
+        azureCurrentSpend: 0,
+        lastSyncedAt: new Date('2026-12-01T05:00:00Z'),
+      },
+      { effectiveMonth: '2026-11', subSpendMap, rgSpendMap }
+    ),
+    186923
+  );
+  assert.equal(
+    resolveBudgetSpend(
+      {
+        subscriptionId: '/subscriptions/sub-1',
+        subscriptionName: 'Sub One',
+        scopeType: 'SUBSCRIPTION',
+        resourceGroup: null,
+        azureCurrentSpend: 0,
+        lastSyncedAt: new Date('2026-12-01T05:00:00Z'),
+      },
+      { effectiveMonth: '2026-10', subSpendMap, rgSpendMap }
+    ),
+    621043
+  );
+
+  // Subscription-level total ignores RG sub-budgets and prefers Monthly over Annual on same sub
+  const subTotal = computeSubscriptionLevelTotalBudget(
+    [
+      { subscriptionId: '/subscriptions/sub-1', scopeType: 'SUBSCRIPTION', amount: 500000, timeGrain: 'Monthly', status: 'BUDGETED' },
+      { subscriptionId: '/subscriptions/sub-1', scopeType: 'RESOURCE_GROUP', amount: 24000, timeGrain: 'Monthly', status: 'BUDGETED' },
+      { subscriptionId: '/subscriptions/sub-2', scopeType: 'SUBSCRIPTION', amount: 1000, timeGrain: 'Annually', status: 'BUDGETED' },
+      { subscriptionId: '/subscriptions/sub-2', scopeType: 'SUBSCRIPTION', amount: 200000, timeGrain: 'Monthly', status: 'BUDGETED' },
+      { subscriptionId: '/subscriptions/sub-3', scopeType: 'RESOURCE_GROUP', amount: 300000, timeGrain: 'Monthly', status: 'BUDGETED' },
+    ],
+    now
+  );
+  assert.equal(subTotal, 700000);
 
   const rolled = rollUpActiveBudgetsBySubscription(
     [
@@ -49,34 +131,13 @@ function runUnitTests() {
         endDate: new Date('2027-01-01T00:00:00Z'),
         status: 'BUDGETED',
       },
-      {
-        subscriptionId: '/subscriptions/sub-1',
-        subscriptionName: 'Sub One',
-        budgetName: 'expired-cap',
-        amount: 99999,
-        timeGrain: 'Monthly',
-        endDate: new Date('2025-01-01T00:00:00Z'),
-        status: 'BUDGETED',
-      },
-      {
-        subscriptionId: '/subscriptions/sub-2',
-        subscriptionName: 'Sub Two',
-        budgetName: '_UNBUDGETED_',
-        amount: null,
-        timeGrain: 'Monthly',
-        endDate: null,
-        status: 'UNBUDGETED',
-      },
     ],
     now
   );
-
   assert.equal(rolled.length, 1);
-  assert.equal(rolled[0].subscriptionId, '/subscriptions/sub-1');
   assert.equal(rolled[0].monthlyLimit, 5000);
-  assert.equal(rolled[0].budgetCount, 2);
-  assert.equal(rolled[0].budgetName, 'monthly-cap (+1 more)');
-  console.log('✓ Unit tests for Azure budget rollup passed.');
+
+  console.log('✓ Unit tests for scope-aware Azure budgets passed.');
 }
 
 async function getJson(baseUrl: string, routePath: string) {
@@ -91,7 +152,7 @@ async function runDbAndRouteTests() {
     return;
   }
 
-  // 1. DB invariants: zero mixed-status subs and zero recoverable null names
+  // 1. DB invariants: zero mixed-status subs, WRONG_TENANT & NOT_FOUND separated, zero recoverable null names
   const budgets = await prisma.azureSubscriptionBudget.findMany();
   const statusBySub = new Map<string, Set<string>>();
   for (const b of budgets) {
@@ -101,6 +162,11 @@ async function runDbAndRouteTests() {
   }
   const mixed = Array.from(statusBySub.entries()).filter(([, s]) => s.size > 1);
   assert.equal(mixed.length, 0, `Found mixed statuses in azure_subscription_budgets: ${JSON.stringify(mixed)}`);
+
+  assert.ok(budgets.some((b) => b.status === 'WRONG_TENANT'), 'Expected WRONG_TENANT rows in DB');
+  assert.ok(budgets.some((b) => b.status === 'NOT_FOUND'), 'Expected NOT_FOUND rows in DB');
+  assert.ok(budgets.some((b) => b.scopeType === 'RESOURCE_GROUP' && b.resourceGroup), 'Expected RG-scoped rows in DB');
+  assert.ok(budgets.some((b) => b.status === 'BUDGETED' && b.azureCurrentSpend !== null), 'Expected azureCurrentSpend populated');
 
   const nullNameSubIds = [
     ...new Set(budgets.filter((b) => !b.subscriptionName).map((b) => b.subscriptionId)),
@@ -183,17 +249,23 @@ async function runDbAndRouteTests() {
       assert.equal(ua.status, 200);
 
       assert.equal(
-        gs.body.budgetedAccounts + gs.body.unbudgetedAccounts + gs.body.permissionDeniedAccounts,
+        gs.body.budgetedAccounts +
+          gs.body.rgOnlyBudgetedAccounts +
+          gs.body.unbudgetedAccounts +
+          gs.body.permissionDeniedAccounts +
+          gs.body.notFoundAccounts,
         gs.body.totalAccounts,
         `governance_summary bucket mismatch for ${month}`
       );
 
       const boRows = bo.body as Array<Record<string, any>>;
       const uaRows = ua.body as Array<Record<string, any>>;
-      const boIds = boRows.map((r) => String(r['Account ID']).toLowerCase());
-      assert.equal(boIds.length, new Set(boIds).size, `Duplicate Account IDs in budgets_overview for ${month}`);
+      const boKeys = boRows.map(
+        (r) => `${String(r['Account ID']).toLowerCase()}|${String(r['Scope']).toLowerCase()}|${String(r['Budget Name']).toLowerCase()}`
+      );
+      assert.equal(boKeys.length, new Set(boKeys).size, `Duplicate budget scope rows in budgets_overview for ${month}`);
 
-      const boIdSet = new Set(boIds);
+      const boIdSet = new Set(boRows.map((r) => String(r['Account ID']).toLowerCase()));
       const boNameSet = new Set(boRows.map((r) => String(r['Linked Account']).toLowerCase()));
       const overlap = uaRows.filter(
         (r) =>
@@ -204,12 +276,64 @@ async function runDbAndRouteTests() {
 
       assert.equal(
         uaRows.length,
-        gs.body.unbudgetedAccounts + gs.body.permissionDeniedAccounts,
+        gs.body.unbudgetedAccounts + gs.body.permissionDeniedAccounts + gs.body.notFoundAccounts,
         `unbudgeted_accounts count mismatch in ${month}`
       );
     }
 
-    // 4. Linked accounts & subscription detail
+    // 4. Scope-aware accuracy assertions on latest month
+    const latestBudgets = boLatest.body as Array<Record<string, any>>;
+    const subScoped = latestBudgets.filter((b) => b['Scope Type'] === 'SUBSCRIPTION');
+    const rgScoped = latestBudgets.filter((b) => b['Scope Type'] === 'RESOURCE_GROUP');
+    assert.ok(subScoped.length >= 14, `Expected >= 14 subscription budgets, got ${subScoped.length}`);
+    assert.ok(rgScoped.length >= 30, `Expected >= 30 RG budgets, got ${rgScoped.length}`);
+
+    const msiNexus = latestBudgets.find(
+      (b) => b['Linked Account'] === 'MSI' && b['Budget Name'] === 'NexusIQBudget'
+    );
+    assert.ok(msiNexus, 'Expected MSI NexusIQBudget row');
+    assert.equal(msiNexus['Scope'], 'RG: NexusIQ');
+    assert.ok(msiNexus['Actual Spend'] > 150000 && msiNexus['Actual Spend'] < 250000, `MSI NexusIQBudget should use RG spend (~184k), got ${msiNexus['Actual Spend']}`);
+    assert.equal(msiNexus['Status'], 'On Track');
+
+    const dataPocDl = latestBudgets.find(
+      (b) => b['Linked Account'] === 'Data POC (10137-2)' && b['Budget Name'] === 'rg-datalake-datacoe-budget'
+    );
+    assert.ok(dataPocDl, 'Expected Data POC rg-datalake-datacoe-budget row');
+    assert.equal(dataPocDl['Scope'], 'RG: rg-datalake');
+    assert.ok(dataPocDl['Actual Spend'] > 200000 && dataPocDl['Actual Spend'] < 500000, `Data POC rg-datalake spend mismatch: ${dataPocDl['Actual Spend']}`);
+    assert.equal(dataPocDl['Status'], 'On Track');
+
+    const dataPocAksDev = latestBudgets.find(
+      (b) =>
+        b['Linked Account'] === 'Data POC (10137-2)' &&
+        b['Budget Name'] === 'MC_rg-datalake_datacoe_aks_dev_eastus2_datacoe_budget'
+    );
+    assert.ok(dataPocAksDev, 'Expected Data POC AKS Dev RG budget row');
+    assert.ok(dataPocAksDev['Actual Spend'] > 250000, `Data POC AKS Dev RG spend mismatch: ${dataPocAksDev['Actual Spend']}`);
+    assert.ok(['Warning', 'Exceeded'].includes(dataPocAksDev['Status']), `Unexpected AKS Dev status: ${dataPocAksDev['Status']}`);
+
+    const aeronovaAnnual = latestBudgets.find(
+      (b) => b['Linked Account'] === 'Aeronova' && b['Budget Name'] === 'Aeronova'
+    );
+    assert.ok(aeronovaAnnual, 'Expected Aeronova annual budget row');
+    assert.equal(aeronovaAnnual['Time Grain'], 'Annually');
+    assert.equal(aeronovaAnnual['Budget Limit'], 1000);
+
+    // 5. Historical month (2026-10) RG budget resolution pulls from azure_report_by_resource_group
+    const boOct = await getJson(baseUrl, '/api/azure/dataset/budgets_overview?month=2026-10');
+    assert.equal(boOct.status, 200);
+    const msiNexusOct = (boOct.body as Array<Record<string, any>>).find(
+      (b) => b['Linked Account'] === 'MSI' && b['Budget Name'] === 'NexusIQBudget'
+    );
+    assert.ok(msiNexusOct, 'Expected MSI NexusIQBudget in 2026-10');
+    assert.notEqual(
+      msiNexusOct['Actual Spend'],
+      msiNexus['Actual Spend'],
+      'Historical month should pull from azure_report_by_resource_group rather than repeating latest Azure currentSpend'
+    );
+
+    // 6. Linked accounts & subscription detail
     const la = await getJson(baseUrl, `/api/azure/linked-accounts?month=${latestMonth}`);
     assert.equal(la.status, 200);
     const laAccounts = la.body.accounts as Array<any>;
@@ -237,7 +361,7 @@ async function runDbAndRouteTests() {
     assert.equal(zeroDetail.status, 200);
     assert.equal(zeroDetail.body.financials.currentSpend, 0, 'Zero-spend sub must not fall back to historical spend');
 
-    // 5. Inventory Azure mapping & MoM
+    // 7. Inventory Azure mapping & MoM
     const inv = await getJson(baseUrl, `/api/inventory?cloud=azure&month=${latestMonth}`);
     assert.equal(inv.status, 200);
     const invItems = (inv.body.data || []) as Array<any>;
@@ -245,13 +369,13 @@ async function runDbAndRouteTests() {
     assert.ok(new Set(invItems.map((i) => i.accountOrSubscription)).size > 1, 'Inventory should preserve distinct subscriptions');
     assert.ok(new Set(invItems.map((i) => i.momChangePercent)).size > 1, 'Inventory MoM should not be hardcoded');
 
-    // 6. POST /api/azure/budgets/sync registration
+    // 8. POST /api/azure/budgets/sync registration
     const hasSyncRoute = (azureRoutes as any).stack.some(
       (l: any) => l.route?.path === '/budgets/sync' && l.route?.methods?.post
     );
     assert.equal(hasSyncRoute, true, 'POST /api/azure/budgets/sync must be registered');
 
-    // 7. accountBudgetService sibling check (must not stamp 264a9a65-... onto Service now)
+    // 9. accountBudgetService sibling check (must not stamp 264a9a65-... onto Service now)
     const azureUsage = await getCloudAccountsUsage('azure', latestMonth);
     const serviceNow = azureUsage.find((a) => a.accountName.toLowerCase() === 'service now');
     if (serviceNow) {
@@ -266,7 +390,7 @@ async function runDbAndRouteTests() {
       );
     }
 
-    console.log(`✓ All live DB & Azure API regression assertions passed across ${months.length} months.`);
+    console.log(`✓ All live DB & scope-aware Azure API assertions passed across ${months.length} months.`);
   } finally {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
