@@ -474,15 +474,21 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       console.warn('MS Graph fetch failed, falling back to ID token:', gErr.message);
     }
 
-    // Resolve email (Graph mail -> userPrincipalName -> ID token fallback)
-    let email = graphUser.mail || graphUser.userPrincipalName;
-    if (!email && tokenData.id_token) {
+    // Resolve email (Graph mail -> userPrincipalName -> ID token fallback) + collect alternate profile emails
+    let idTokenClaims: any = {};
+    if (tokenData.id_token) {
       try {
         const payloadBase64 = tokenData.id_token.split('.')[1];
-        const decoded = JSON.parse(Buffer.from(payloadBase64, 'base64').toString('utf8'));
-        email = decoded.email || decoded.preferred_username || decoded.upn;
+        idTokenClaims = JSON.parse(Buffer.from(payloadBase64, 'base64').toString('utf8'));
       } catch {}
     }
+
+    const email =
+      graphUser.mail ||
+      graphUser.userPrincipalName ||
+      idTokenClaims.email ||
+      idTokenClaims.preferred_username ||
+      idTokenClaims.upn;
 
     if (!email) {
       const targetUrl = new URL(returnUrl, baseUrl);
@@ -490,11 +496,23 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       return res.redirect(targetUrl.toString());
     }
 
+    const candidateSsoEmails = [
+      graphUser.mail,
+      graphUser.userPrincipalName,
+      ...(Array.isArray(graphUser.otherMails) ? graphUser.otherMails : []),
+      ...(Array.isArray(graphUser.proxyAddresses) ? graphUser.proxyAddresses : []),
+      idTokenClaims.email,
+      idTokenClaims.preferred_username,
+      idTokenClaims.upn,
+    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+
     const normalizedEmail = String(email).trim().toLowerCase();
     const displayName = graphUser.displayName || normalizedEmail.split('@')[0].replace(/[._-]/g, ' ');
     const department = graphUser.department || graphUser.jobTitle || 'Digital Engineering';
     const isSystemAdmin = isAdminEmail(normalizedEmail);
-    const ownerInfo = !isSystemAdmin ? await getUserAccountRedirect(normalizedEmail) : null;
+    const ownerInfo = !isSystemAdmin
+      ? await getUserAccountRedirect(normalizedEmail, candidateSsoEmails)
+      : null;
     const authRole: 'admin' | 'owner' | 'basic' = isSystemAdmin ? 'admin' : (ownerInfo ? 'owner' : 'basic');
     const redirectUrl = isSystemAdmin ? '/' : (ownerInfo?.redirectUrl || '/newrequest');
 
@@ -548,6 +566,15 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       }
     }
 
+    const compactOwnedAccounts = ownerInfo?.ownedAccounts
+      ?.slice(0, 20)
+      .map((a) => ({
+        cloudProvider: a.cloudProvider,
+        accountId: a.accountId,
+        accountName: a.accountName,
+        parentAccountId: a.parentAccountId || null,
+      }));
+
     const authPayload = {
       id: userRecord?.id || `sso-${Date.now()}`,
       name: userRecord?.name || displayName,
@@ -557,7 +584,7 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       provider: 'azure-ad',
       loginTime: new Date().toISOString(),
       redirectUrl,
-      ownedAccounts: ownerInfo?.ownedAccounts,
+      ownedAccounts: compactOwnedAccounts,
     };
 
     setSessionCookie(

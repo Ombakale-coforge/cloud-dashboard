@@ -8,12 +8,13 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import authRoutes from './routes/auth.ts';
 import requestRoutes from './routes/requests.ts';
-import awsRoutes from './routes/aws.ts';
+import awsRoutes, { warmOrgAccountsCache } from './routes/aws.ts';
 import azureRoutes from './routes/azure.ts';
 import gcpRoutes from './routes/gcp.ts';
 import inventoryRoutes from './routes/inventory.ts';
 import chatRoutes from './routes/chat.ts';
 import budgetRoutes from './routes/budgets.ts';
+import { warmAzureOwnershipCache } from './services/accountOwnershipService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -117,5 +118,9 @@ if (resolvedPfx) {
     console.log(`🚀 Cost Intelligence API listening on http://localhost:${PORT}`);
   });
 }
+
+// Warm AWS Organizations and Azure Resource Graph ownership caches on startup so SSO owner lookups are instant
+warmOrgAccountsCache();
+warmAzureOwnershipCache();
 
 export default app;

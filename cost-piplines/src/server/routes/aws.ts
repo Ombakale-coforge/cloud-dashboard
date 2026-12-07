@@ -40,7 +40,14 @@ export interface OrgAccountMeta {
 }
 
 const orgAccountsCache = new Map<string, { fetchedAt: number; data: Map<string, OrgAccountMeta> }>();
-const ORG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const orgAccountsInflight = new Map<string, Promise<Map<string, OrgAccountMeta>>>();
+const ORG_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+export function warmOrgAccountsCache(): void {
+  for (const configId of ['account-1', 'account-2']) {
+    getOrgAccountsMetadata(configId).catch(() => {});
+  }
+}
 
 export function getCurrentWeekBounds(now = new Date()) {
   const dayOfWeek = now.getDay(); // 0 (Sun) .. 6 (Sat)
@@ -55,8 +62,9 @@ export function getCurrentWeekBounds(now = new Date()) {
 export async function getOrgAccountsMetadata(configId: string, dbAccountId?: number): Promise<Map<string, OrgAccountMeta>> {
   const cacheKey = configId || 'account-1';
   const cached = orgAccountsCache.get(cacheKey);
-  if (cached && Date.now() - cached.fetchedAt < ORG_CACHE_TTL_MS && cached.data.size > 0) {
-    return cached.data;
+  const isFresh = Boolean(cached && Date.now() - cached.fetchedAt < ORG_CACHE_TTL_MS && cached.data.size > 0);
+  if (isFresh) {
+    return cached!.data;
   }
 
   const creds = getAwsCredentials(cacheKey);
@@ -64,121 +72,141 @@ export async function getOrgAccountsMetadata(configId: string, dbAccountId?: num
     return cached?.data || new Map();
   }
 
-  try {
-    const orgClient = new OrganizationsClient({
-      region: creds.region,
-      credentials: {
-        accessKeyId: creds.accessKeyId,
-        secretAccessKey: creds.secretAccessKey,
-      },
-    });
+  const startFetch = (): Promise<Map<string, OrgAccountMeta>> => {
+    const existingInflight = orgAccountsInflight.get(cacheKey);
+    if (existingInflight) return existingInflight;
 
-    const metaMap = new Map<string, OrgAccountMeta>();
-    const accountList: Array<{ id: string; name?: string; email?: string; status?: string; joinedMethod?: string; joinedTimestamp?: string }> = [];
+    const promise = (async () => {
+      try {
+        const orgClient = new OrganizationsClient({
+          region: creds.region,
+          credentials: {
+            accessKeyId: creds.accessKeyId,
+            secretAccessKey: creds.secretAccessKey,
+          },
+        });
 
-    for await (const page of paginateListAccounts({ client: orgClient }, {})) {
-      for (const acc of page.Accounts || []) {
-        if (acc.Id) {
-          const joinedIso = acc.JoinedTimestamp ? new Date(acc.JoinedTimestamp).toISOString() : undefined;
-          const item = {
-            id: acc.Id,
-            name: acc.Name,
-            email: acc.Email,
-            status: acc.Status,
-            joinedMethod: acc.JoinedMethod,
-            joinedTimestamp: joinedIso,
-          };
-          accountList.push(item);
-          metaMap.set(acc.Id, { ...item });
-        }
-      }
-    }
+        const metaMap = new Map<string, OrgAccountMeta>();
+        const accountList: Array<{ id: string; name?: string; email?: string; status?: string; joinedMethod?: string; joinedTimestamp?: string }> = [];
 
-    // Concurrently fetch tags in batches of 10 for Owner Name and WBS Code
-    const BATCH_SIZE = 10;
-    for (let i = 0; i < accountList.length; i += BATCH_SIZE) {
-      const chunk = accountList.slice(i, i + BATCH_SIZE);
-      await Promise.all(
-        chunk.map(async (acc) => {
-          try {
-            const tagRes = await orgClient.send(new ListTagsForResourceCommand({ ResourceId: acc.id }));
-            const tags = tagRes.Tags || [];
-            let ownerName: string | undefined;
-            let wbsCode: string | undefined;
-            const ownerEmailSet = new Set<string>();
-            if (acc.email) {
-              const accEmails = acc.email.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || [];
-              for (const em of accEmails) ownerEmailSet.add(em.toLowerCase());
+        for await (const page of paginateListAccounts({ client: orgClient }, {})) {
+          for (const acc of page.Accounts || []) {
+            if (acc.Id) {
+              const joinedIso = acc.JoinedTimestamp ? new Date(acc.JoinedTimestamp).toISOString() : undefined;
+              const item = {
+                id: acc.Id,
+                name: acc.Name,
+                email: acc.Email,
+                status: acc.Status,
+                joinedMethod: acc.JoinedMethod,
+                joinedTimestamp: joinedIso,
+              };
+              accountList.push(item);
+              metaMap.set(acc.Id, { ...item });
             }
-
-            for (const t of tags) {
-              const k = (t.Key || '').trim().toLowerCase();
-              const v = (t.Value || '').trim();
-              if (!v) continue;
-
-              // Collect email addresses from owner/contact/POC/manager/requestor/email tags
-              if (/(owner|contact|poc|spoc|manager|request(?:or|er)|email|lead)/i.test(k)) {
-                const tagEmails = v.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || [];
-                for (const em of tagEmails) ownerEmailSet.add(em.toLowerCase());
-              }
-
-              // Owner Name detection: "Owner Name", "Owner Name:", "Owner", "Point-of-Contact Name"
-              if (!ownerName) {
-                if (k === 'owner name' || k === 'owner name:' || k === 'owner' || k === 'account owner') {
-                  ownerName = v;
-                } else if (k === 'point-of-contact name' || k === 'contact name') {
-                  ownerName = v;
-                }
-              }
-
-              // WBS / Project Code detection: "wbs", "wbs code", "wbscode", "project code", "ledgercode", "prcode"
-              if (!wbsCode) {
-                if (k.includes('wbs') || k === 'wbs code' || k === 'wbscode') {
-                  wbsCode = v;
-                } else if (k === 'ledgercode' || k.includes('prcode') || k === 'project code' || k === 'costcenter' || k === 'cost center') {
-                  wbsCode = v;
-                }
-              }
-            }
-
-            const existing = metaMap.get(acc.id);
-            if (existing) {
-              if (ownerName) existing.ownerName = ownerName;
-              if (ownerEmailSet.size > 0) existing.ownerEmails = Array.from(ownerEmailSet);
-              if (wbsCode) existing.wbsCode = wbsCode;
-            }
-          } catch {
-            // ignore tag fetch failures on individual accounts
           }
-        })
-      );
-    }
+        }
 
-    if (metaMap.size > 0) {
-      orgAccountsCache.set(cacheKey, { fetchedAt: Date.now(), data: metaMap });
+        // Concurrently fetch tags in batches of 10 for Owner Name and WBS Code
+        const BATCH_SIZE = 10;
+        for (let i = 0; i < accountList.length; i += BATCH_SIZE) {
+          const chunk = accountList.slice(i, i + BATCH_SIZE);
+          await Promise.all(
+            chunk.map(async (acc) => {
+              try {
+                const tagRes = await orgClient.send(new ListTagsForResourceCommand({ ResourceId: acc.id }));
+                const tags = tagRes.Tags || [];
+                let ownerName: string | undefined;
+                let wbsCode: string | undefined;
+                const ownerEmailSet = new Set<string>();
+                if (acc.email) {
+                  const accEmails = acc.email.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || [];
+                  for (const em of accEmails) ownerEmailSet.add(em.toLowerCase());
+                }
 
-      // Background sync JoinedTimestamp -> firstSeenAt in SQL Server if prisma is available
-      if (prisma && dbAccountId) {
-        Promise.all(
-          Array.from(metaMap.values())
-            .filter((m) => m.joinedTimestamp)
-            .map((m) =>
-              prisma.awsLinkedAccount
-                .updateMany({
-                  where: { accountId: dbAccountId, linkedAccountId: m.id },
-                  data: { firstSeenAt: new Date(m.joinedTimestamp!) },
-                })
-                .catch(() => null)
-            )
-        ).catch(() => null);
+                for (const t of tags) {
+                  const k = (t.Key || '').trim().toLowerCase();
+                  const v = (t.Value || '').trim();
+                  if (!v) continue;
+
+                  // Collect email addresses from owner/contact/POC/manager/requestor/email tags
+                  if (/(owner|contact|poc|spoc|manager|request(?:or|er)|email|lead)/i.test(k)) {
+                    const tagEmails = v.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || [];
+                    for (const em of tagEmails) ownerEmailSet.add(em.toLowerCase());
+                  }
+
+                  // Owner Name detection: "Owner Name", "Owner Name:", "Owner", "Point-of-Contact Name"
+                  if (!ownerName) {
+                    if (k === 'owner name' || k === 'owner name:' || k === 'owner' || k === 'account owner') {
+                      ownerName = v;
+                    } else if (k === 'point-of-contact name' || k === 'contact name') {
+                      ownerName = v;
+                    }
+                  }
+
+                  // WBS / Project Code detection: "wbs", "wbs code", "wbscode", "project code", "ledgercode", "prcode"
+                  if (!wbsCode) {
+                    if (k.includes('wbs') || k === 'wbs code' || k === 'wbscode') {
+                      wbsCode = v;
+                    } else if (k === 'ledgercode' || k.includes('prcode') || k === 'project code' || k === 'costcenter' || k === 'cost center') {
+                      wbsCode = v;
+                    }
+                  }
+                }
+
+                const existing = metaMap.get(acc.id);
+                if (existing) {
+                  if (ownerName) existing.ownerName = ownerName;
+                  if (ownerEmailSet.size > 0) existing.ownerEmails = Array.from(ownerEmailSet);
+                  if (wbsCode) existing.wbsCode = wbsCode;
+                }
+              } catch {
+                // ignore tag fetch failures on individual accounts
+              }
+            })
+          );
+        }
+
+        if (metaMap.size > 0) {
+          orgAccountsCache.set(cacheKey, { fetchedAt: Date.now(), data: metaMap });
+
+          // Background sync JoinedTimestamp -> firstSeenAt in SQL Server if prisma is available
+          if (prisma && dbAccountId) {
+            Promise.all(
+              Array.from(metaMap.values())
+                .filter((m) => m.joinedTimestamp)
+                .map((m) =>
+                  prisma.awsLinkedAccount
+                    .updateMany({
+                      where: { accountId: dbAccountId, linkedAccountId: m.id },
+                      data: { firstSeenAt: new Date(m.joinedTimestamp!) },
+                    })
+                    .catch(() => null)
+                )
+            ).catch(() => null);
+          }
+        }
+
+        return metaMap;
+      } catch (err: any) {
+        console.warn(`[AWS Orgs Metadata] Could not list accounts for ${cacheKey}:`, err.message);
+        return cached?.data || new Map();
+      } finally {
+        orgAccountsInflight.delete(cacheKey);
       }
-    }
+    })();
 
-    return metaMap;
-  } catch (err: any) {
-    console.warn(`[AWS Orgs Metadata] Could not list accounts for ${cacheKey}:`, err.message);
-    return cached?.data || new Map();
+    orgAccountsInflight.set(cacheKey, promise);
+    return promise;
+  };
+
+  // Stale-while-revalidate: serve stale cache immediately and refresh in background
+  if (cached && cached.data.size > 0) {
+    startFetch().catch(() => {});
+    return cached.data;
   }
+
+  return startFetch();
 }
 
 

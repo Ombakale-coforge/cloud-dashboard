@@ -13,6 +13,36 @@ const OWNER_TAG_KEY_PATTERN =
   /(owner|created[\s_-]*by|creator|managed[\s_-]*by|contact|poc|spoc|manager|lead|team|maintainer|email|author|request(?:or|er))/i;
 const EMAIL_EXTRACT_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 const CACHE_TTL_MS = 30 * 60 * 1000;
+const CORPORATE_EQUIVALENT_DOMAINS = [
+  'coforge.com',
+  'encora.com',
+  'coforgetech.com',
+  'niit-tech.com',
+  'cigniti.com',
+];
+const CORPORATE_DOMAIN_SET = new Set(CORPORATE_EQUIVALENT_DOMAINS);
+
+export function expandCorporateEmailAliases(email: string, extraEmails?: string[]): Set<string> {
+  const seeds = new Set<string>();
+  for (const raw of [email, ...(extraEmails || [])]) {
+    for (const em of extractEmails(raw)) {
+      seeds.add(em);
+    }
+  }
+  const expanded = new Set<string>(seeds);
+  for (const em of seeds) {
+    const atIdx = em.indexOf('@');
+    if (atIdx <= 0) continue;
+    const localPart = em.slice(0, atIdx);
+    const domain = em.slice(atIdx + 1);
+    if (CORPORATE_DOMAIN_SET.has(domain)) {
+      for (const sisterDomain of CORPORATE_EQUIVALENT_DOMAINS) {
+        expanded.add(`${localPart}@${sisterDomain}`);
+      }
+    }
+  }
+  return expanded;
+}
 
 export interface OwnedCloudAccount {
   cloudProvider: 'azure' | 'aws';
@@ -280,9 +310,12 @@ async function resolvePrincipalsViaGraph(
       for (const obj of data.value || []) {
         const id = clean(obj.id).toLowerCase();
         if (!id) continue;
+        const principalEmails = [clean(obj.mail), clean(obj.userPrincipalName), clean(obj.appId)]
+          .filter(Boolean)
+          .join(' ');
         resolved.set(id, {
           displayName: clean(obj.displayName) || null,
-          emailOrUpn: clean(obj.mail || obj.userPrincipalName || obj.appId) || null,
+          emailOrUpn: principalEmails || null,
         });
       }
     }
@@ -354,88 +387,118 @@ export function clearAzureOwnershipCache(): void {
   azureCache = { expiresAt: 0 };
 }
 
+export function warmAzureOwnershipCache(): void {
+  getAzureOwnershipIndex(false).catch(() => {});
+}
+
 async function getAzureOwnershipIndex(forceRefresh = false): Promise<Map<string, OwnedCloudAccount[]>> {
   const now = Date.now();
   if (!forceRefresh && azureCache.index && azureCache.expiresAt > now) {
     return azureCache.index;
   }
-  if (!forceRefresh && azureCache.inflight) {
-    return azureCache.inflight;
+
+  const startRefresh = (): Promise<Map<string, OwnedCloudAccount[]>> => {
+    if (azureCache.inflight) return azureCache.inflight;
+    const inflight = fetchAzureOwnershipIndex()
+      .then((index) => {
+        azureCache = { expiresAt: Date.now() + CACHE_TTL_MS, index };
+        return index;
+      })
+      .catch((err) => {
+        console.warn('[AzureOwnership] Resource Graph refresh failed:', err?.message || err);
+        azureCache = azureCache.index ? { expiresAt: Date.now() + 60_000, index: azureCache.index } : { expiresAt: 0 };
+        return azureCache.index || new Map<string, OwnedCloudAccount[]>();
+      });
+    azureCache = { expiresAt: azureCache.expiresAt, index: azureCache.index, inflight };
+    return inflight;
+  };
+
+  // Stale-while-revalidate: serve cached Azure index immediately and refresh in background
+  if (!forceRefresh && azureCache.index && azureCache.index.size > 0) {
+    startRefresh().catch(() => {});
+    return azureCache.index;
   }
 
-  const inflight = fetchAzureOwnershipIndex()
-    .then((index) => {
-      azureCache = { expiresAt: Date.now() + CACHE_TTL_MS, index };
-      return index;
-    })
-    .catch((err) => {
-      console.warn('[AzureOwnership] Resource Graph refresh failed:', err?.message || err);
-      azureCache = azureCache.index ? { expiresAt: Date.now() + 60_000, index: azureCache.index } : { expiresAt: 0 };
-      return azureCache.index || new Map<string, OwnedCloudAccount[]>();
-    });
-
-  azureCache = { expiresAt: azureCache.expiresAt, index: azureCache.index, inflight };
-  return inflight;
+  return startRefresh();
 }
 
-async function getOwnedAwsAccounts(normalizedEmail: string): Promise<OwnedCloudAccount[]> {
-  const seen = new Map<string, { account: OwnedCloudAccount; sources: Set<string> }>();
-
-  // 1. Immediately read verified contacts from data/unbudgeted_aws_accounts.json (instant local read)
+function getLocalFallbackAzureAccounts(aliasSet: Set<string>): OwnedCloudAccount[] {
+  const seen = new Map<string, OwnedCloudAccount>();
+  if (aliasSet.size === 0) return [];
   try {
-    const unbudgetedPath = path.resolve(__dirname, '../../../data/unbudgeted_aws_accounts.json');
-    if (fs.existsSync(unbudgetedPath)) {
-      const unbudgetedList = JSON.parse(fs.readFileSync(unbudgetedPath, 'utf8'));
-      if (Array.isArray(unbudgetedList)) {
-        for (const item of unbudgetedList) {
-          const rawEmails = `${item.contactEmail || ''} ${item.ownerEmail || ''} ${item.email || ''}`;
-          const contactEmails = extractEmails(rawEmails);
-          if (!contactEmails.includes(normalizedEmail)) continue;
-
-          let configId = 'account-1';
-          if (item.parentAccount && (/account-2/i.test(item.parentAccount) || /5131/i.test(item.parentAccount))) {
-            configId = 'account-2';
-          }
-
-          let existing = seen.get(item.accountId);
-          if (!existing) {
-            existing = {
-              account: {
-                cloudProvider: 'aws',
-                accountId: item.accountId,
-                accountName: item.accountName || item.accountId,
-                parentAccountId: configId,
-                state: item.status || 'ACTIVE',
-                ownershipSources: [],
-                projectCode: null,
-                costCode: null,
-              },
-              sources: new Set(),
-            };
-            seen.set(item.accountId, existing);
-          }
-          existing.sources.add('AWS Point of Contact');
-        }
-      }
+    const azurePath = path.resolve(__dirname, '../../../data/unbudgeted_azure_accounts.json');
+    if (!fs.existsSync(azurePath)) return [];
+    const list = JSON.parse(fs.readFileSync(azurePath, 'utf8'));
+    if (!Array.isArray(list)) return [];
+    for (const item of list) {
+      const rawEmails = `${item.contactEmail || ''} ${item.ownerEmail || ''} ${item.email || ''}`;
+      const emails = extractEmails(rawEmails);
+      if (!emails.some((em) => aliasSet.has(em))) continue;
+      const subId = normalizeSubscriptionId(item.accountId || item.subscriptionId || '');
+      if (!subId || seen.has(subId)) continue;
+      seen.set(subId, {
+        cloudProvider: 'azure',
+        accountId: subId,
+        accountName: clean(item.accountName || item.subscriptionName) || subId,
+        parentAccountId: 'azure-root',
+        state: clean(item.status) || 'Enabled',
+        ownershipSources: ['Azure Point of Contact'],
+        projectCode: null,
+        costCode: null,
+      });
     }
   } catch (err: any) {
-    console.warn('[AWS Point of Contact] Could not read unbudgeted_aws_accounts.json:', err.message);
+    console.warn('[Azure Ownership] Could not read unbudgeted_azure_accounts.json:', err.message);
   }
+  return Array.from(seen.values()).sort((a, b) =>
+    a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' })
+  );
+}
 
-  // If already matched from local verified accounts list, return immediately (sub-millisecond login response)
-  if (seen.size > 0) {
-    return Array.from(seen.values())
-      .map(({ account, sources }) => ({
-        ...account,
-        ownershipSources: Array.from(sources).sort(),
-      }))
-      .sort((a, b) => a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' }));
-  }
+async function getOwnedAwsAccounts(
+  normalizedEmail: string,
+  extraEmails?: string[]
+): Promise<OwnedCloudAccount[]> {
+  const aliasSet = expandCorporateEmailAliases(normalizedEmail, extraEmails);
+  if (aliasSet.size === 0) return [];
 
-  // 2. Query Org metadata with a 2s timeout so logins never hang if AWS SDK is slow
+  const matchesAlias = (emails: string[]) => emails.some((em) => aliasSet.has(em));
+  const seen = new Map<string, { account: OwnedCloudAccount; sources: Set<string> }>();
+
+  const recordMatch = (
+    accountId: string,
+    accountName: string,
+    parentAccountId: string,
+    state: string,
+    source: string,
+    projectCode?: string | null
+  ) => {
+    let existing = seen.get(accountId);
+    if (!existing) {
+      existing = {
+        account: {
+          cloudProvider: 'aws',
+          accountId,
+          accountName: accountName || accountId,
+          parentAccountId,
+          state: state || 'ACTIVE',
+          ownershipSources: [],
+          projectCode: projectCode || null,
+          costCode: null,
+        },
+        sources: new Set(),
+      };
+      seen.set(accountId, existing);
+    } else if (projectCode && !existing.account.projectCode) {
+      existing.account.projectCode = projectCode;
+    }
+    existing.sources.add(source);
+  };
+
+  // 1. Query live/cached AWS Organizations metadata (30m cache + stale-while-revalidate; 15s cold timeout)
   try {
     const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('AWS Org metadata lookup timed out')), 2000)
+      setTimeout(() => reject(new Error('AWS Org metadata lookup timed out')), 15000)
     );
     const results = await Promise.race([
       Promise.allSettled([
@@ -450,33 +513,64 @@ async function getOwnedAwsAccounts(normalizedEmail: string): Promise<OwnedCloudA
       if (res.status !== 'fulfilled') return;
       const configId = configIds[idx];
       for (const acc of res.value.values()) {
-        const accountEmailMatched = acc.email && extractEmails(acc.email).includes(normalizedEmail);
-        const tagEmailMatched = Array.isArray(acc.ownerEmails) && acc.ownerEmails.includes(normalizedEmail);
+        const accountEmailMatched = acc.email ? matchesAlias(extractEmails(acc.email)) : false;
+        const tagEmailMatched = Array.isArray(acc.ownerEmails) && matchesAlias(acc.ownerEmails);
         if (!accountEmailMatched && !tagEmailMatched) continue;
 
-        let existing = seen.get(acc.id);
-        if (!existing) {
-          existing = {
-            account: {
-              cloudProvider: 'aws',
-              accountId: acc.id,
-              accountName: acc.name || acc.id,
-              parentAccountId: configId,
-              state: acc.status || 'ACTIVE',
-              ownershipSources: [],
-              projectCode: acc.wbsCode || null,
-              costCode: null,
-            },
-            sources: new Set(),
-          };
-          seen.set(acc.id, existing);
+        if (accountEmailMatched) {
+          recordMatch(acc.id, acc.name || acc.id, configId, acc.status || 'ACTIVE', 'AWS Account Email', acc.wbsCode);
         }
-        if (accountEmailMatched) existing.sources.add('AWS Account Email');
-        if (tagEmailMatched) existing.sources.add('AWS Org Tag');
+        if (tagEmailMatched) {
+          recordMatch(acc.id, acc.name || acc.id, configId, acc.status || 'ACTIVE', 'AWS Org Tag', acc.wbsCode);
+        }
       }
     });
-  } catch {
-    // AWS Org lookup timed out or failed; local unbudgeted accounts remain intact
+  } catch (err: any) {
+    console.warn('[AWS Ownership] Live AWS Org lookup skipped:', err?.message || err);
+  }
+
+  // 2. Supplement/fallback from local snapshots (data/aws_live_tags.json & data/unbudgeted_aws_accounts.json)
+  try {
+    const liveTagsPath = path.resolve(__dirname, '../../../data/aws_live_tags.json');
+    if (fs.existsSync(liveTagsPath)) {
+      const liveList = JSON.parse(fs.readFileSync(liveTagsPath, 'utf8'));
+      if (Array.isArray(liveList)) {
+        for (const item of liveList) {
+          const tagTexts = Object.entries(item.tags || {})
+            .filter(([k]) => OWNER_TAG_KEY_PATTERN.test(k))
+            .map(([, v]) => clean(v))
+            .join(' ');
+          const allEmails = extractEmails(`${item.email || ''} ${tagTexts}`);
+          if (!matchesAlias(allEmails)) continue;
+          const configId = /coforge|5131/i.test(String(item.organization || '')) ? 'account-2' : 'account-1';
+          recordMatch(item.accountId, item.accountName || item.accountId, configId, item.status || 'ACTIVE', 'AWS Org Tag');
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[AWS Ownership] Could not read aws_live_tags.json:', err.message);
+  }
+
+  try {
+    const unbudgetedPath = path.resolve(__dirname, '../../../data/unbudgeted_aws_accounts.json');
+    if (fs.existsSync(unbudgetedPath)) {
+      const unbudgetedList = JSON.parse(fs.readFileSync(unbudgetedPath, 'utf8'));
+      if (Array.isArray(unbudgetedList)) {
+        for (const item of unbudgetedList) {
+          const rawEmails = `${item.contactEmail || ''} ${item.ownerEmail || ''} ${item.email || ''}`;
+          const contactEmails = extractEmails(rawEmails);
+          if (!matchesAlias(contactEmails)) continue;
+
+          let configId = 'account-1';
+          if (item.parentAccount && (/account-2/i.test(item.parentAccount) || /5131/i.test(item.parentAccount))) {
+            configId = 'account-2';
+          }
+          recordMatch(item.accountId, item.accountName || item.accountId, configId, item.status || 'ACTIVE', 'AWS Point of Contact');
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[AWS Point of Contact] Could not read unbudgeted_aws_accounts.json:', err.message);
   }
 
   return Array.from(seen.values())
@@ -489,22 +583,39 @@ async function getOwnedAwsAccounts(normalizedEmail: string): Promise<OwnedCloudA
 
 export async function getOwnedCloudAccounts(
   email: string,
-  options?: { forceRefresh?: boolean }
+  options?: { forceRefresh?: boolean; extraEmails?: string[] }
 ): Promise<OwnedCloudAccount[]> {
   const normalizedEmail = clean(email).toLowerCase();
-  if (!normalizedEmail) return [];
+  const aliasSet = expandCorporateEmailAliases(normalizedEmail, options?.extraEmails);
+  if (aliasSet.size === 0) return [];
 
   const azureTimeout = new Promise<Map<string, OwnedCloudAccount[]>>((resolve) =>
-    setTimeout(() => resolve(new Map()), 3000)
+    setTimeout(() => resolve(new Map()), 15000)
   );
 
   const [azureIndex, awsOwned] = await Promise.all([
     Promise.race([getAzureOwnershipIndex(Boolean(options?.forceRefresh)), azureTimeout]),
-    getOwnedAwsAccounts(normalizedEmail),
+    getOwnedAwsAccounts(normalizedEmail, options?.extraEmails),
   ]);
 
-  const azureOwned = azureIndex.get(normalizedEmail) || [];
-  return [...azureOwned, ...awsOwned];
+  const azureSeen = new Map<string, OwnedCloudAccount>();
+  for (const alias of aliasSet) {
+    for (const acc of azureIndex.get(alias) || []) {
+      if (!azureSeen.has(acc.accountId)) {
+        azureSeen.set(acc.accountId, acc);
+      }
+    }
+  }
+  // Supplement/fallback with local Azure owner contacts if Resource Graph was cold or missed a subscription
+  for (const acc of getLocalFallbackAzureAccounts(aliasSet)) {
+    if (!azureSeen.has(acc.accountId)) {
+      azureSeen.set(acc.accountId, acc);
+    }
+  }
+  const azureOwned = Array.from(azureSeen.values()).sort((a, b) =>
+    a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' })
+  );
+  return [...awsOwned, ...azureOwned];
 }
 
 export async function findOwnedAccount(
@@ -536,29 +647,21 @@ export interface AccountRedirectInfo {
   ownedAccounts: OwnedCloudAccount[];
 }
 
-export async function getUserAccountRedirect(email: string): Promise<AccountRedirectInfo | null> {
+export async function getUserAccountRedirect(
+  email: string,
+  extraEmails?: string[]
+): Promise<AccountRedirectInfo | null> {
   const normalizedEmail = clean(email).toLowerCase();
-  if (!normalizedEmail) return null;
+  if (!normalizedEmail && (!extraEmails || extraEmails.length === 0)) return null;
 
-  // Fast path: Immediately check AWS accounts from local metadata and unbudgeted list
-  const awsAccounts = await getOwnedAwsAccounts(normalizedEmail);
-  const foundAi = awsAccounts.find((a) => /Practice-AI-PROD/i.test(a.accountName));
-  if (foundAi) {
-    return {
-      isOwner: true,
-      redirectUrl: `/linked-accounts/${encodeURIComponent(foundAi.accountId)}?account=${encodeURIComponent(foundAi.parentAccountId || 'account-1')}`,
-      primaryAccount: foundAi,
-      ownedAccounts: awsAccounts,
-    };
-  }
-
-  const accounts = await getOwnedCloudAccounts(normalizedEmail);
+  const accounts = await getOwnedCloudAccounts(normalizedEmail, { extraEmails });
   if (!accounts || accounts.length === 0) return null;
 
-  // Prefer the first account in the list (or Practice-AI-PROD if present)
+  // Prefer Practice-AI-PROD if present, then an ACTIVE AWS account, then any ACTIVE account, else first
   const primaryAccount =
     accounts.find((a) => /Practice-AI-PROD/i.test(a.accountName)) ||
-    accounts.find((a) => (a.state || '').toUpperCase() === 'ACTIVE') ||
+    accounts.find((a) => a.cloudProvider === 'aws' && (a.state || '').toUpperCase() === 'ACTIVE') ||
+    accounts.find((a) => ['ACTIVE', 'ENABLED'].includes((a.state || '').toUpperCase())) ||
     accounts[0];
 
   let redirectUrl = '/newrequest';
@@ -566,7 +669,10 @@ export async function getUserAccountRedirect(email: string): Promise<AccountRedi
     redirectUrl = `/linked-accounts/${encodeURIComponent(primaryAccount.accountId)}?account=${encodeURIComponent(primaryAccount.parentAccountId || 'account-1')}`;
   } else if (primaryAccount.cloudProvider === 'azure') {
     const cleanSubId = (primaryAccount.accountId || '').replace(/^\/?subscriptions\//i, '').trim();
-    redirectUrl = `/azure/subscriptions/${encodeURIComponent(cleanSubId)}`;
+    const nameQuery = primaryAccount.accountName
+      ? `?name=${encodeURIComponent(primaryAccount.accountName)}`
+      : '';
+    redirectUrl = `/azure/subscriptions/${encodeURIComponent(cleanSubId)}${nameQuery}`;
   }
 
   return {

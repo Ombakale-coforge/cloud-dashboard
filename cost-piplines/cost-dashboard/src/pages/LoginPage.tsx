@@ -41,7 +41,12 @@ export function LoginPage() {
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (ssoUserParam) {
       try {
-        const ssoUser = JSON.parse(decodeURIComponent(ssoUserParam));
+        let ssoUser: any;
+        try {
+          ssoUser = JSON.parse(ssoUserParam);
+        } catch {
+          ssoUser = JSON.parse(decodeURIComponent(ssoUserParam));
+        }
         setAuthenticatedUser(ssoUser);
         window.history.replaceState({}, document.title, window.location.pathname);
         if (ssoUser.role === "admin") {

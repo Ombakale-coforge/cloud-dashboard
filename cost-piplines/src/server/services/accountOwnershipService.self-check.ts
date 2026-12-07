@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   buildAzureOwnershipIndex,
+  expandCorporateEmailAliases,
   extractEmails,
   normalizeSubscriptionId,
   type RawRgRow,
@@ -109,6 +110,18 @@ function runSelfCheck() {
   // Resource-level RBAC scope and unrelated users should not appear
   assert.equal(index.get('vmonly@coforge.com'), undefined);
   assert.equal(index.get('stranger@coforge.com'), undefined);
+
+  // 4. Corporate sister-domain email aliasing (@coforge.com <-> @encora.com <-> @coforgetech.com)
+  const rajivAliases = expandCorporateEmailAliases('Rajiv.Khanayat@coforge.com');
+  assert.equal(rajivAliases.has('rajiv.khanayat@coforge.com'), true);
+  assert.equal(rajivAliases.has('rajiv.khanayat@encora.com'), true);
+  assert.equal(rajivAliases.has('rajiv.khanayat@coforgetech.com'), true);
+  assert.equal(rajivAliases.has('rajiv.khanayat@niit-tech.com'), true);
+  assert.equal(rajivAliases.has('other.user@encora.com'), false);
+
+  // Non-corporate domains must NOT expand to corporate domains
+  const externalAliases = expandCorporateEmailAliases('user@gmail.com');
+  assert.deepEqual(Array.from(externalAliases), ['user@gmail.com']);
 
   console.log('✅ accountOwnershipService self-check passed!');
 }
