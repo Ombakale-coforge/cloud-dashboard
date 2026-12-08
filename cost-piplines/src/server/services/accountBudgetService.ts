@@ -24,6 +24,12 @@ import {
 } from './accountOwnershipService.ts';
 import { recordEmailAudit } from '../../logging/auditLogger.ts';
 import { convertAzureInrToUsd, getAzureUsdToInrRate } from '../../utils/azureCurrency.ts';
+import {
+  type AlertDeliveryMode,
+  getAlertDeliveryMode,
+  isAlertReviewMode,
+  stageAlertForReview,
+} from './alertReviewService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -121,8 +127,9 @@ export interface UpsertAccountBudgetInput {
 
 export interface EmailDeliveryResult {
   sent: boolean;
+  stagedForReview?: boolean;
   previewed: boolean;
-  transport: 'graph' | 'smtp' | 'preview';
+  transport: 'graph' | 'smtp' | 'preview' | 'review-queue';
   recipients: string[];
   subject: string;
   messageId?: string;
@@ -2256,6 +2263,33 @@ export async function deliverHtmlEmail(options: {
     };
   }
 
+  if (
+    (auditCategory === 'budget-threshold' || auditCategory === 'azure-daily-burst') &&
+    isAlertReviewMode()
+  ) {
+    const blockedMsg = 'Blocked direct alert send while ALERT_DELIVERY_MODE=review.';
+    recordEmailAudit({
+      category: auditCategory,
+      source: auditSource,
+      to: recipients,
+      cc,
+      subject: options.subject,
+      transport: 'preview',
+      status: 'skipped',
+      attachments: attachmentNames,
+      error: blockedMsg,
+    });
+    return {
+      sent: false,
+      previewed: true,
+      transport: 'preview',
+      recipients,
+      subject: options.subject,
+      previewPath,
+      error: blockedMsg,
+    };
+  }
+
   let lastError = '';
 
   // 1. Primary Transport: Microsoft Graph API
@@ -2439,6 +2473,61 @@ export async function sendAccountUsageEmail(
       : mode === 'threshold'
       ? resolveGlobalAlertCcEmails()
       : [];
+  const previewFilename = `account-budget-${mode}-${item.cloudProvider}-${item.budgetSource || 'manual'}-${item.id}-${safeId}-${Date.now()}.html`;
+
+  if (mode === 'threshold' && !options?.dryRun && isAlertReviewMode()) {
+    if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+    const previewPath = path.join(LOG_DIR, previewFilename);
+    fs.writeFileSync(previewPath, html, 'utf-8');
+
+    const dedupKey = `${item.cloudProvider}:${item.budgetSource || 'manual'}:${item.id}:${item.thresholdCrossed || item.status}:${item.evaluationMonth}`;
+    const scopeLabel =
+      item.scopeType === 'RESOURCE_GROUP' && item.resourceGroup
+        ? `RG: ${item.resourceGroup}`
+        : 'Subscription';
+    const metricSummary = `${item.percentUsed.toFixed(1)}% (${item.thresholdCrossed || item.status}) | Spend ${item.currentSpend} / Budget ${item.monthlyBudget} ${item.billingCurrency}`;
+
+    const stageRes = await stageAlertForReview({
+      alertKind: 'budget_threshold',
+      dedupKey,
+      cloudProvider: item.cloudProvider,
+      accountId: item.accountId,
+      accountName: item.accountName,
+      budgetName: item.budgetName ?? null,
+      scopeLabel,
+      evaluationPeriod: item.evaluationMonth,
+      metricSummary,
+      subject,
+      intendedTo: recipients,
+      intendedCc: cc,
+      recipientSources: item.recipientSources || [],
+      usedFallback: Boolean(item.usedFallbackEmail),
+      htmlContent: html,
+      textContent: text,
+    });
+
+    recordEmailAudit({
+      category: 'budget-threshold',
+      source: 'accountBudgetService',
+      to: recipients,
+      cc,
+      subject,
+      transport: 'review-queue',
+      status: stageRes.staged ? 'staged' : 'failed',
+      ...(stageRes.error ? { error: stageRes.error } : {}),
+    });
+
+    return {
+      sent: false,
+      stagedForReview: stageRes.staged,
+      previewed: true,
+      transport: 'review-queue',
+      recipients,
+      subject,
+      previewPath,
+      ...(stageRes.error ? { error: stageRes.error } : {}),
+    };
+  }
 
   return deliverHtmlEmail({
     recipients,
@@ -2447,7 +2536,7 @@ export async function sendAccountUsageEmail(
     html,
     text,
     dryRun: options?.dryRun,
-    previewFilename: `account-budget-${mode}-${item.cloudProvider}-${item.budgetSource || 'manual'}-${item.id}-${safeId}-${Date.now()}.html`,
+    previewFilename,
     auditCategory: mode === 'threshold' ? 'budget-threshold' : 'budget-instant',
     auditSource: 'accountBudgetService',
   });
@@ -2479,10 +2568,12 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
   month?: string;
   dryRun?: boolean;
 }): Promise<{
+  deliveryMode: AlertDeliveryMode;
   evaluatedCount: number;
   breachedCount: number;
   triggeredCount: number;
   sentCount: number;
+  stagedCount: number;
   failedCount: number;
   ccEmails: string[];
   results: BudgetEvaluationSummaryItem[];
@@ -2558,6 +2649,7 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
   let breachedCount = 0;
   let triggeredCount = 0;
   let sentCount = 0;
+  let stagedCount = 0;
   let failedCount = 0;
   const results: BudgetEvaluationSummaryItem[] = [];
   const evaluations: BudgetEvaluationSummaryItem[] = [];
@@ -2627,8 +2719,9 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
       }
 
       const emailResult = await sendAccountUsageEmail(item, 'threshold', undefined, { cc: ccEmails });
-      if (emailResult.sent) {
-        sentCount++;
+      if (emailResult.sent || emailResult.stagedForReview) {
+        if (emailResult.sent) sentCount++;
+        else stagedCount++;
         if (item.thresholdCrossed) {
           if (budgetSource === 'azure_arm') {
             await markAzureSyncedBudgetNotified(item.id, item.thresholdCrossed, item.evaluationMonth);
@@ -2668,10 +2761,12 @@ export async function evaluateAndNotifyAllAccountBudgets(options?: {
   }
 
   return {
+    deliveryMode: getAlertDeliveryMode(),
     evaluatedCount: allCandidates.length,
     breachedCount,
     triggeredCount,
     sentCount,
+    stagedCount,
     failedCount,
     ccEmails,
     results,

@@ -87,7 +87,15 @@ async function main() {
 
     for (const r of summary.results) {
       const b = r.burst;
-      const tag = opts.dryRun ? '[DRY-RUN]' : r.skippedReason ? `[SKIP:${r.skippedReason}]` : r.emailResult?.sent ? '[SENT]' : '[FAILED]';
+      const tag = opts.dryRun
+        ? '[DRY-RUN]'
+        : r.skippedReason
+        ? `[SKIP:${r.skippedReason}]`
+        : r.emailResult?.stagedForReview
+        ? '[STAGED:REVIEW]'
+        : r.emailResult?.sent
+        ? '[SENT]'
+        : '[FAILED]';
       const route = r.usedFallback ? 'fallback' : 'owner';
       console.log(
         `${tag} "${b.subscriptionName}" (${b.subscriptionId}) | ` +
@@ -99,12 +107,12 @@ async function main() {
     }
 
     summaryNote =
-      `evaluated=${summary.subscriptionsEvaluated}, bursts=${summary.burstsDetected}, ` +
-      `sent=${summary.emailsSent}, skippedAlreadySent=${summary.skippedAlreadySent}, ` +
+      `mode=${summary.deliveryMode}, evaluated=${summary.subscriptionsEvaluated}, bursts=${summary.burstsDetected}, ` +
+      `sent=${summary.emailsSent}, staged=${summary.stagedCount}, skippedAlreadySent=${summary.skippedAlreadySent}, ` +
       `skippedNoRecipients=${summary.skippedNoRecipients}, failed=${summary.failedCount}`;
     console.log(
-      `[AzureDailyBurst] Summary: sent=${summary.emailsSent}, skippedAlreadySent=${summary.skippedAlreadySent}, ` +
-        `skippedNoRecipients=${summary.skippedNoRecipients}, failed=${summary.failedCount}`
+      `[AzureDailyBurst] Summary (${summary.deliveryMode}): sent=${summary.emailsSent}, staged=${summary.stagedCount}, ` +
+        `skippedAlreadySent=${summary.skippedAlreadySent}, skippedNoRecipients=${summary.skippedNoRecipients}, failed=${summary.failedCount}`
     );
 
     if (!opts.dryRun && summary.failedCount > 0) {

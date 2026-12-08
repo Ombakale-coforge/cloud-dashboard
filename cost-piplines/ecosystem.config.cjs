@@ -14,6 +14,7 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
         PORT: 3001,
+        ALERT_DELIVERY_MODE: 'review',
       },
     },
     {
@@ -44,6 +45,7 @@ module.exports = {
       error_file: 'logs/cron-manager-report-error.log',
       env: {
         NODE_ENV: 'production',
+        ALERT_DELIVERY_MODE: 'review',
       },
     },
     {
@@ -59,6 +61,7 @@ module.exports = {
       error_file: 'logs/cron-budget-emails-error.log',
       env: {
         NODE_ENV: 'production',
+        ALERT_DELIVERY_MODE: 'review',
       },
     },
     {
@@ -74,6 +77,23 @@ module.exports = {
       error_file: 'logs/cron-burst-alerts-error.log',
       env: {
         NODE_ENV: 'production',
+        ALERT_DELIVERY_MODE: 'review',
+      },
+    },
+    {
+      name: 'daily-alert-review-digest',
+      script: 'node_modules/tsx/dist/cli.mjs',
+      args: 'src/send_alert_review_digest.ts',
+      cwd: __dirname,
+      autorestart: false,
+      cron_restart: '45 9 * * *', // Runs every day at 9:45 AM (server local time)
+      watch: false,
+      time: true,
+      out_file: 'logs/cron-alert-review-out.log',
+      error_file: 'logs/cron-alert-review-error.log',
+      env: {
+        NODE_ENV: 'production',
+        ALERT_DELIVERY_MODE: 'review',
       },
     },
     {

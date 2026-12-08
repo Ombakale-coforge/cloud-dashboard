@@ -12,6 +12,7 @@ export type EmailAuditCategory =
   | 'budget-threshold'
   | 'budget-instant'
   | 'azure-daily-burst'
+  | 'alert-review-digest'
   | 'account-request'
   | 'azure-anomaly-alert'
   | 'azure-meter-budget'
@@ -27,8 +28,8 @@ export interface EmailAuditRecord {
   cc?: string[];
   from?: string;
   subject: string;
-  transport: 'graph' | 'smtp' | 'preview' | 'none';
-  status: 'sent' | 'failed' | 'dry-run' | 'skipped';
+  transport: 'graph' | 'smtp' | 'preview' | 'none' | 'review-queue';
+  status: 'sent' | 'failed' | 'dry-run' | 'skipped' | 'staged';
   attachments?: string[];
   messageId?: string;
   error?: string;

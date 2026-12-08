@@ -38,6 +38,7 @@ export const EXPECTED_DAILY_JOBS = [
   'daily-cost-report-email',
   'daily-budget-emails',
   'azure-daily-cost-burst-alerts',
+  'daily-alert-review-digest',
 ] as const;
 
 // ponytail: Microsoft Graph sendMail caps total inline request ~3-4MB (~33% base64 overhead); use upload sessions if logs ever need >1.5MB attached.

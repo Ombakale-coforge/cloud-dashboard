@@ -74,19 +74,19 @@ async function runThresholdsMode(provider: string, month: string | undefined, dr
 
   let failed = 0;
   for (const r of summary.results) {
-    if (!r.emailResult?.sent) failed++;
+    if (!r.emailResult?.sent && !r.emailResult?.stagedForReview) failed++;
     const budgetLabel = r.budgetName ? ` "${r.budgetName}"` : '';
     const scopePart = r.scopeLabel && r.scopeLabel !== 'Subscription' ? ` [${r.scopeLabel}]` : '';
     const srcTag = r.recipientSources.length > 0 ? r.recipientSources.join('+') : 'none';
     console.log(
-      `[threshold][${r.budgetSource}] ${r.cloudProvider.toUpperCase()} "${r.accountName}"${budgetLabel}${scopePart} (${r.thresholdCrossed}): ` +
-        `sent=${Boolean(r.emailResult?.sent)} via=${r.emailResult?.transport || 'none'} | ` +
+      `[threshold][${r.budgetSource}][${summary.deliveryMode}] ${r.cloudProvider.toUpperCase()} "${r.accountName}"${budgetLabel}${scopePart} (${r.thresholdCrossed}): ` +
+        `sent=${Boolean(r.emailResult?.sent)} staged=${Boolean(r.emailResult?.stagedForReview)} via=${r.emailResult?.transport || 'none'} | ` +
         `to=${r.recipients.join(', ')} (sources=${srcTag}${r.usedFallback ? ', fallback' : ''}) | cc=${ccStr}`
     );
   }
   console.log(
-    `Threshold evaluation finished: ${summary.evaluatedCount} active, ` +
-      `${summary.breachedCount} breached, ${summary.triggeredCount} triggered (${summary.sentCount} sent, ${summary.failedCount} failed).`
+    `Threshold evaluation finished (${summary.deliveryMode}): ${summary.evaluatedCount} active, ` +
+      `${summary.breachedCount} breached, ${summary.triggeredCount} triggered (${summary.sentCount} sent, ${summary.stagedCount} staged, ${summary.failedCount} failed).`
   );
   return failed > 0 ? 1 : 0;
 }

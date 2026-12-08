@@ -75,7 +75,7 @@ async function enrichAndNotifySavedBudget(
   ) {
     try {
       emailNotification = await sendAccountUsageEmail(enriched, 'threshold');
-      if (emailNotification.sent && enriched.thresholdCrossed) {
+      if ((emailNotification.sent || emailNotification.stagedForReview) && enriched.thresholdCrossed) {
         await markThresholdNotified(saved.id, enriched.thresholdCrossed, enriched.evaluationMonth);
         enriched.lastNotifiedThreshold = enriched.thresholdCrossed;
         enriched.lastNotifiedMonth = enriched.evaluationMonth;
