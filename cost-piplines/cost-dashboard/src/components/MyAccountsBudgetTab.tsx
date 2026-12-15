@@ -118,6 +118,7 @@ export function MyAccountsBudgetTab() {
   const navigate = useNavigate();
 
   const [accounts, setAccounts] = useState<OwnedAccountItem[]>([]);
+  const [hiddenUnbilledCount, setHiddenUnbilledCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -152,6 +153,7 @@ export function MyAccountsBudgetTab() {
       if (res.status === 401) {
         setSessionExpired(true);
         setAccounts([]);
+        setHiddenUnbilledCount(0);
         return;
       }
 
@@ -160,6 +162,7 @@ export function MyAccountsBudgetTab() {
         throw new Error(data.message || data.error || "Failed to load your owned accounts.");
       }
       setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
+      setHiddenUnbilledCount(Number(data.hiddenUnbilledCount || 0));
     } catch (err: any) {
       setError(err?.message || "Unable to fetch your cloud accounts.");
     } finally {
@@ -566,19 +569,31 @@ export function MyAccountsBudgetTab() {
           </h3>
           <p className="text-xs text-muted-foreground max-w-lg mx-auto">
             {accounts.length === 0
-              ? `No Azure subscriptions (RBAC Owner or Owner/POC tags) or AWS linked accounts matched "${user?.email}". If you manage a subscription under a different tag or need access, contact FinOps.`
+              ? hiddenUnbilledCount > 0
+                ? `${hiddenUnbilledCount} cloud account(s) linked to "${user?.email}" have no billed usage in the FinOps database yet (e.g., $0 usage, disabled, or non-EA offers) and are hidden until billing data is synced.`
+                : `No billed Azure subscriptions (RBAC Owner or Owner/POC tags) or AWS linked accounts matched "${user?.email}". If you manage an active billed subscription under a different tag or need access, contact FinOps.`
               : "Try clearing your search query or switching provider filters."}
           </p>
         </Card>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="space-y-4">
+          {hiddenUnbilledCount > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 px-4 py-2.5 text-xs text-muted-foreground">
+              {hiddenUnbilledCount} additional owned account(s) without billed usage in the FinOps database (e.g., $0 spend, disabled, or non-EA offers) are hidden and will appear automatically once usage is synced.
+            </div>
+          )}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {filteredAccounts.map((acc) => {
             const b = acc.manualBudget;
             const statusMeta = b ? getStatusBadge(b.status) : null;
             const progressPct = b ? Math.min(100, Math.max(0, b.percentUsed)) : 0;
+            const azParams = new URLSearchParams();
+            if (acc.evaluationMonth) azParams.set("month", acc.evaluationMonth);
+            if (acc.accountName) azParams.set("name", acc.accountName);
+            const azQs = azParams.toString();
             const detailHref =
               acc.cloudProvider === "azure"
-                ? `/azure/subscriptions/${encodeURIComponent(acc.accountId.replace(/^\/?subscriptions\//i, ""))}${acc.evaluationMonth ? `?month=${encodeURIComponent(acc.evaluationMonth)}` : ""}${acc.accountName ? `&name=${encodeURIComponent(acc.accountName)}` : ""}`
+                ? `/azure/subscriptions/${encodeURIComponent(acc.accountId.replace(/^\/?subscriptions\//i, ""))}${azQs ? `?${azQs}` : ""}`
                 : `/linked-accounts/${encodeURIComponent(acc.accountId)}?account=${encodeURIComponent(acc.parentAccountId || "account-1")}${acc.evaluationMonth ? `&month=${encodeURIComponent(acc.evaluationMonth)}` : ""}`;
 
             return (
@@ -757,6 +772,7 @@ export function MyAccountsBudgetTab() {
               </Card>
             );
           })}
+          </div>
         </div>
       )}
 

@@ -4,6 +4,7 @@ import {
   buildAzureSubscriptionOwnerDirectory,
   expandCorporateEmailAliases,
   extractEmails,
+  filterOwnedAccountsByDb,
   normalizeSubscriptionId,
   resolveAzureAlertRecipients,
   resolveAzureFallbackEmails,
@@ -243,6 +244,56 @@ function runSelfCheck() {
   // Non-corporate domains must NOT expand to corporate domains
   const externalAliases = expandCorporateEmailAliases('user@gmail.com');
   assert.deepEqual(Array.from(externalAliases), ['user@gmail.com']);
+
+  // 7. DB-seeded account filtering (parity with FinOps DB + fail-open when null)
+  const sampleOwned = [
+    {
+      cloudProvider: 'azure' as const,
+      accountId: '34d9f509-17d3-4909-89e8-21bf8e4c5c5e',
+      accountName: 'Adecco-Coforge',
+      ownershipSources: ['RBAC Owner (Subscription)'],
+    },
+    {
+      cloudProvider: 'azure' as const,
+      accountId: 'cc189529-847d-4bdc-9e2f-16475f5e0228',
+      accountName: 'DP - Copasys - US',
+      ownershipSources: ['RBAC Owner (Subscription)'],
+    },
+    {
+      cloudProvider: 'azure' as const,
+      accountId: 'unmatched-guid-1234',
+      accountName: 'SCCC-POC-Subscription',
+      ownershipSources: ['Subscription Tag: Owner'],
+    },
+    {
+      cloudProvider: 'aws' as const,
+      accountId: '123456789012',
+      accountName: 'Seeded AWS App',
+      ownershipSources: ['AWS Account Email'],
+    },
+    {
+      cloudProvider: 'aws' as const,
+      accountId: '999999999999',
+      accountName: 'Unseeded Sandbox AWS',
+      ownershipSources: ['AWS Org Tag'],
+    },
+  ];
+  const filteredDb = filterOwnedAccountsByDb(sampleOwned, {
+    azureIds: new Set(['34d9f509-17d3-4909-89e8-21bf8e4c5c5e']),
+    azureNames: new Set(['sccc-poc-subscription']),
+    awsIds: new Set(['123456789012']),
+    awsNames: new Set(),
+  });
+  assert.equal(filteredDb.hiddenCount, 2);
+  assert.deepEqual(
+    filteredDb.visible.map((a) => a.accountId),
+    ['34d9f509-17d3-4909-89e8-21bf8e4c5c5e', 'unmatched-guid-1234', '123456789012']
+  );
+
+  // Fail-open when seededKeys is null (e.g. DB unreachable)
+  const failOpen = filterOwnedAccountsByDb(sampleOwned, null);
+  assert.equal(failOpen.hiddenCount, 0);
+  assert.equal(failOpen.visible.length, sampleOwned.length);
 
   console.log('✅ accountOwnershipService self-check passed!');
 }

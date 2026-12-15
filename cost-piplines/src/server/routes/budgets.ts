@@ -22,7 +22,7 @@ import {
 import { requireAuth, requireRole } from '../auth/middleware.ts';
 import {
   findOwnedAccount,
-  getOwnedCloudAccounts,
+  getOwnedCloudAccountsWithStats,
   normalizeSubscriptionId,
   type OwnedCloudAccount,
 } from '../services/accountOwnershipService.ts';
@@ -166,7 +166,10 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === 'true';
     const monthParam = req.query.month ? String(req.query.month).trim() : undefined;
 
-    const ownedAccounts = await getOwnedCloudAccounts(requestedEmail, { forceRefresh });
+    const { accounts: ownedAccounts, hiddenUnbilledCount } = await getOwnedCloudAccountsWithStats(
+      requestedEmail,
+      { forceRefresh }
+    );
     const [usageList, rawBudgets] = await Promise.all([
       getCloudAccountsUsage('all', monthParam),
       listRawBudgets('all'),
@@ -206,6 +209,7 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
     return res.json({
       userEmail: requestedEmail,
       totalOwned: accounts.length,
+      hiddenUnbilledCount,
       accounts,
     });
   } catch (err: any) {
@@ -326,7 +330,8 @@ router.delete('/my-accounts/budget/:id', requireAuth, async (req: Request, res: 
         req.user!.email.toLowerCase(),
         existing.cloudProvider,
         existing.accountId,
-        existing.accountName
+        existing.accountName,
+        { onlySeededInDb: false }
       );
       if (!owned) {
         return res.status(403).json({
