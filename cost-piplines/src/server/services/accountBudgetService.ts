@@ -8,6 +8,7 @@ import { prisma } from '../db.ts';
 import { ensureAlertTablesExist } from '../db-alert-tables.ts';
 import { DEMO_GCP_PROJECTS, getBigQueryClient, resolveBillingTable } from '../routes/gcp.ts';
 import {
+  buildAzureSubscriptionUsageWhere,
   isActiveBudget,
   normalizeMonthlyBudgetLimit,
 } from '../routes/azure.ts';
@@ -1349,24 +1350,8 @@ async function resolveAzureSubscriptionTopServices(
         by: ['service'],
         where: {
           usageMonth: evaluationMonth,
-          isDuplicateOfEarlierRow: false,
-          isSupersededByLaterRow: false,
           ...(cleanRg ? { resourceGroup: cleanRg } : {}),
-          AND: [
-            {
-              OR: [
-                { subscriptionId: accountId },
-                { subscriptionId: cleanSubId },
-                { subscriptionName: accountName },
-              ],
-            },
-            {
-              OR: [
-                { ingestionRunId: null },
-                { ingestionRun: { status: 'success' } },
-              ],
-            },
-          ],
+          ...buildAzureSubscriptionUsageWhere(accountId, accountName),
         },
         _sum: { effectiveCost: true, billedCost: true },
       });
