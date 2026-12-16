@@ -47,6 +47,16 @@ import {
   type ExternalBudgetTrigger,
 } from "@/components/ManualBudgetAlertsSection";
 import { matchBudgetToAccount } from "@/lib/budgetMatcher";
+import { useAuth } from "@/lib/auth";
+
+const NOTES_KEY = "overBudgetAccountNotes";
+const loadNotes = (): Record<string, string> => {
+  try {
+    return JSON.parse(localStorage.getItem(NOTES_KEY) || "{}");
+  } catch {
+    return {};
+  }
+};
 
 interface LinkedAccountItem {
   linkedAccountId: string;
@@ -137,7 +147,7 @@ export function LinkedAccountsPage() {
       ? (initialStatusParam as "ACTIVE" | "SUSPENDED")
       : "ALL"
   );
-  const [budgetFilter, setBudgetFilter] = useState<"ALL" | "BUDGETED" | "UNBUDGETED">("ALL");
+  const [budgetFilter, setBudgetFilter] = useState<"ALL" | "BUDGETED" | "UNBUDGETED" | "OVER">("ALL");
   const [createdFilter, setCreatedFilter] = useState<"ALL" | "THIS_WEEK" | "NEWEST">(
     initialFilterParam === "new-this-week" ? "THIS_WEEK" : "ALL"
   );
@@ -145,6 +155,19 @@ export function LinkedAccountsPage() {
     initialFilterParam === "new-this-week"
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { isAdmin } = useAuth();
+  const [detailAcc, setDetailAcc] = useState<LinkedAccountItem | null>(null);
+  const [notes, setNotes] = useState<Record<string, string>>(loadNotes);
+
+  const updateNote = (id: string, text: string) => {
+    setNotes((prev) => {
+      const next = { ...prev };
+      if (text.trim()) next[id] = text;
+      else delete next[id];
+      localStorage.setItem(NOTES_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
 
   // Pagination
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -185,6 +208,14 @@ export function LinkedAccountsPage() {
         b.accountId.toLowerCase() === acc.linkedAccountId.toLowerCase() ||
         b.accountName.toLowerCase() === acc.accountName.toLowerCase()
     );
+
+  const getBudgetAmount = (acc: LinkedAccountItem): number | null =>
+    findManualBudgetForAccount(acc)?.monthlyBudget ?? acc.budgetAmount ?? null;
+
+  const isOverBudget = (acc: LinkedAccountItem) => {
+    const amt = getBudgetAmount(acc);
+    return acc.status?.toUpperCase() === "ACTIVE" && amt != null && amt > 0 && acc.currentSpend > amt;
+  };
 
   const handleQuickSendEmail = async (acc: LinkedAccountItem) => {
     const existing = findManualBudgetForAccount(acc);
@@ -402,7 +433,9 @@ export function LinkedAccountsPage() {
       list = list.filter((a) => a.status.toUpperCase() === statusFilter);
     }
 
-    if (budgetFilter === "BUDGETED") {
+    if (budgetFilter === "OVER") {
+      list = list.filter((a) => isOverBudget(a));
+    } else if (budgetFilter === "BUDGETED") {
       list = list.filter((a) => a.hasBudget && a.status.toUpperCase() === "ACTIVE");
     } else if (budgetFilter === "UNBUDGETED") {
       list = list.filter((a) => !a.hasBudget && (statusFilter !== "ALL" || a.status.toUpperCase() === "ACTIVE"));
@@ -419,7 +452,7 @@ export function LinkedAccountsPage() {
     }
 
     return list;
-  }, [data, searchQuery, statusFilter, budgetFilter, createdFilter]);
+  }, [data, searchQuery, statusFilter, budgetFilter, createdFilter, manualBudgets]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAccounts.length / ITEMS_PER_PAGE));
   const paginatedAccounts = useMemo(() => {
@@ -959,6 +992,16 @@ export function LinkedAccountsPage() {
                   >
                     Unbudgeted
                   </button>
+                  <button
+                    onClick={() => { setBudgetFilter("OVER"); setCurrentPage(1); }}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
+                      budgetFilter === "OVER"
+                        ? "bg-background text-rose-600 dark:text-rose-400 shadow-xs font-semibold"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Over Budget{data ? ` (${data.accounts.filter((a) => isOverBudget(a)).length})` : ""}
+                  </button>
                 </div>
               </div>
             </div>
@@ -1094,7 +1137,15 @@ export function LinkedAccountsPage() {
                     const isNegativeMoM = acc.momChangePercent < 0;
 
                     return (
-                      <TableRow key={acc.linkedAccountId} className="hover:bg-muted/30">
+                      <TableRow
+                        key={acc.linkedAccountId}
+                        className={`hover:bg-muted/30 ${isOverBudget(acc) ? "bg-rose-50/60 dark:bg-rose-950/20" : ""} ${isAdmin && isOverBudget(acc) ? "cursor-pointer" : ""}`}
+                        onClick={(e) => {
+                          if (!isAdmin || !isOverBudget(acc)) return;
+                          if ((e.target as HTMLElement).closest("a,button")) return;
+                          setDetailAcc(acc);
+                        }}
+                      >
                         {/* Name and ID */}
                         <TableCell className="py-3 px-4">
                           <div className="flex flex-col">
@@ -1105,6 +1156,11 @@ export function LinkedAccountsPage() {
                               >
                                 {acc.accountName}
                               </Link>
+                              {isOverBudget(acc) && (
+                                <Badge className="bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-500/30 text-[9px] px-1.5 py-0 font-bold">
+                                  OVER BUDGET
+                                </Badge>
+                              )}
                               {acc.isCreatedCurrentWeek && (
                                 <Badge className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 text-[9px] px-1.5 py-0 font-bold">
                                   NEW THIS WEEK
@@ -1209,8 +1265,7 @@ export function LinkedAccountsPage() {
                         {/* Budget */}
                         <TableCell className="py-3 px-4 text-right whitespace-nowrap text-xs font-semibold font-mono text-foreground">
                           {(() => {
-                            const manual = findManualBudgetForAccount(acc);
-                            const amt = manual?.monthlyBudget ?? acc.budgetAmount;
+                            const amt = getBudgetAmount(acc);
                             return amt != null && amt > 0 ? (
                               fmt(amt)
                             ) : (
@@ -1365,6 +1420,63 @@ export function LinkedAccountsPage() {
             </div>
           </CardContent>
         </Card>
+
+        {isAdmin && detailAcc && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setDetailAcc(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-lg bg-background border shadow-xl p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between">
+                <div>
+                  <h3 className="font-semibold text-sm">{detailAcc.accountName}</h3>
+                  <p className="text-[11px] font-mono text-muted-foreground">{detailAcc.linkedAccountId}</p>
+                </div>
+                <button className="text-muted-foreground hover:text-foreground text-lg leading-none" onClick={() => setDetailAcc(null)}>
+                  ×
+                </button>
+              </div>
+
+              <div className="rounded-md border border-rose-300 bg-rose-50 dark:bg-rose-950/30 p-3 text-xs flex justify-between">
+                <span>Over budget</span>
+                <span className="font-mono font-semibold">
+                  {fmt(detailAcc.currentSpend)} / {fmt(getBudgetAmount(detailAcc) ?? 0)}
+                </span>
+              </div>
+
+              <div className="text-xs space-y-1">
+                <div className="font-semibold uppercase tracking-wider text-muted-foreground text-[10px]">Owner details</div>
+                <div><span className="text-muted-foreground">Name: </span>{detailAcc.ownerName || "Unassigned"}</div>
+                <div><span className="text-muted-foreground">Email: </span>{detailAcc.email || "N/A"}</div>
+                <div><span className="text-muted-foreground">WBS Code: </span>{detailAcc.wbsCode || "N/A"}</div>
+                <div><span className="text-muted-foreground">Created: </span>{formatCreatedDate(detailAcc.createdAt)}</div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold uppercase tracking-wider text-muted-foreground text-[10px]">Note</label>
+                <textarea
+                  className="w-full rounded-md border bg-background p-2 text-xs min-h-[80px]"
+                  placeholder="e.g. Contacted owner, trying to fix"
+                  value={notes[detailAcc.linkedAccountId] || ""}
+                  onChange={(e) => updateNote(detailAcc.linkedAccountId, e.target.value)}
+                />
+                <div className="flex justify-between items-center">
+                  <span className="text-[10px] text-muted-foreground">Saved automatically</span>
+                  <button
+                    className="text-xs px-3 py-1 rounded-md border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                    disabled={!notes[detailAcc.linkedAccountId]}
+                    onClick={() => updateNote(detailAcc.linkedAccountId, "")}
+                  >
+                    Dispute
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <ManualBudgetAlertsSection
           defaultProvider="aws"
