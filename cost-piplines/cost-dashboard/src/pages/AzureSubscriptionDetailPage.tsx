@@ -1108,7 +1108,7 @@ export function AzureSubscriptionDetailPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {liveAzure.resourceGroups.slice(0, 10).map((rg, idx) => (
+                  {liveAzure.resourceGroups.map((rg, idx) => (
                     <TableRow key={idx} className="hover:bg-muted/30">
                       <TableCell className="py-2.5 px-4 font-mono font-medium text-xs text-foreground">
                         {rg.resourceGroup}
