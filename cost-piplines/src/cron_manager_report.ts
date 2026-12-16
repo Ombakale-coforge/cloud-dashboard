@@ -97,8 +97,8 @@ async function main() {
     await execStep('evaluate-account-budgets', 'Evaluate Multi-Cloud Account Budgets', async () => {
       const budgetEval = await evaluateAndNotifyAllAccountBudgets();
       const summary =
-        `Evaluated ${budgetEval.evaluatedCount} account budget(s) — ${budgetEval.breachedCount} at/over threshold, ` +
-        `${budgetEval.triggeredCount} triggered (${budgetEval.sentCount} sent, ${budgetEval.failedCount} failed).`;
+        `Evaluated ${budgetEval.evaluatedCount} account budget(s) [${budgetEval.deliveryMode}] — ${budgetEval.breachedCount} at/over threshold, ` +
+        `${budgetEval.triggeredCount} triggered (${budgetEval.sentCount} sent, ${budgetEval.stagedCount} staged for review, ${budgetEval.failedCount} failed).`;
       console.log(`✅ ${summary}`);
       if (budgetEval.failedCount > 0) {
         throw new Error(`${budgetEval.failedCount} budget threshold email(s) failed to deliver.`);

@@ -67,7 +67,7 @@ function runSelfCheck() {
       status: 'BUDGETED',
       lastSyncedAt: '2026-12-03T06:00:00Z',
     },
-    // Should STILL BE EVALUATED because it is RESOURCE_GROUP scoped on sub-manual
+    // Should STILL BE EVALUATED using FOCUS rgSpendMap (ignoring stale azureCurrentSpend)
     {
       id: 2,
       subscriptionId: 'sub-manual',
@@ -78,7 +78,7 @@ function runSelfCheck() {
       resourceGroup: 'RG-AI',
       category: 'Cost',
       amount: 50000,
-      azureCurrentSpend: 42000,
+      azureCurrentSpend: 99999,
       currency: 'INR',
       timeGrain: 'Monthly',
       endDate: '2027-01-01T00:00:00Z',
@@ -86,7 +86,7 @@ function runSelfCheck() {
       status: 'BUDGETED',
       lastSyncedAt: '2026-12-03T06:00:00Z',
     },
-    // Should use historical FOCUS spend & normalized Annual->Monthly limit (120000 / 12 = 10000)
+    // Should use FOCUS spend & normalized Annual->Monthly limit (120000 / 12 = 10000) even in same month
     {
       id: 3,
       subscriptionId: 'sub-annual',
@@ -97,7 +97,7 @@ function runSelfCheck() {
       resourceGroup: null,
       category: 'Cost',
       amount: 120000,
-      azureCurrentSpend: 5000, // stale from 2026-12, evaluating 2026-11
+      azureCurrentSpend: 5000, // stale from 2026-12, ignored in favor of FOCUS DB
       currency: 'INR',
       timeGrain: 'Annually',
       endDate: '2027-01-01T00:00:00Z',
@@ -105,7 +105,7 @@ function runSelfCheck() {
       status: 'BUDGETED',
       lastSyncedAt: '2026-12-03T06:00:00Z',
     },
-    // Cross-tenant / empty owner -> Tier 5 fallback banner
+    // Cross-tenant / empty owner -> Tier 5 fallback banner (uses FOCUS subSpendMap)
     {
       id: 4,
       subscriptionId: 'sub-cross',
@@ -116,7 +116,7 @@ function runSelfCheck() {
       resourceGroup: null,
       category: 'Cost',
       amount: 10000,
-      azureCurrentSpend: 11000,
+      azureCurrentSpend: 100,
       currency: 'INR',
       timeGrain: 'Monthly',
       endDate: '2027-01-01T00:00:00Z',
@@ -161,6 +161,44 @@ function runSelfCheck() {
       status: 'BUDGETED',
       lastSyncedAt: '2026-12-03T06:00:00Z',
     },
+    // Dec 3 MS_Fabric regression: stale Nov azureCurrentSpend (93.5%) must NOT trigger when FOCUS is 83.3 INR ($0.98)
+    {
+      id: 7,
+      subscriptionId: '/subscriptions/f4a93de3-431e-41c7-a854-adf5ba7e9f9d',
+      subscriptionName: 'MS_Fabric',
+      budgetName: 'monthly-cap-peak-avg',
+      budgetResourceId: '/subscriptions/f4a93de3-431e-41c7-a854-adf5ba7e9f9d/providers/microsoft.consumption/budgets/monthly-cap-peak-avg',
+      scopeType: 'SUBSCRIPTION',
+      resourceGroup: null,
+      category: 'Cost',
+      amount: 501029.1,
+      azureCurrentSpend: 468477.5,
+      currency: 'INR',
+      timeGrain: 'Monthly',
+      endDate: '2027-01-01T00:00:00Z',
+      contactEmails: '["sharad.jain@coforge.com"]',
+      status: 'BUDGETED',
+      lastSyncedAt: '2026-12-03T06:00:00Z',
+    },
+    // GUID key matching when subscriptionName differs or was renamed
+    {
+      id: 8,
+      subscriptionId: '/subscriptions/guid-only-sub',
+      subscriptionName: 'Renamed Sub',
+      budgetName: 'guid-cap',
+      budgetResourceId: '/subscriptions/guid-only-sub/providers/microsoft.consumption/budgets/guid-cap',
+      scopeType: 'SUBSCRIPTION',
+      resourceGroup: null,
+      category: 'Cost',
+      amount: 10000,
+      azureCurrentSpend: 99999,
+      currency: 'INR',
+      timeGrain: 'Monthly',
+      endDate: '2027-01-01T00:00:00Z',
+      contactEmails: '["guid-owner@coforge.com"]',
+      status: 'BUDGETED',
+      lastSyncedAt: '2026-12-03T06:00:00Z',
+    },
   ];
 
   const ownerDirectory = new Map<string, AzureSubscriptionOwnerEntry>([
@@ -188,20 +226,25 @@ function runSelfCheck() {
     ],
   ]);
 
-  // Same-month evaluation (2026-12)
+  // Same-month evaluation (2026-12) — strictly uses FOCUS DB maps, ignoring stale azureCurrentSpend
   const decEvaluations = buildSyncedAzureEvaluations({
     syncedBudgets,
     manualAzureBudgets,
-    subSpendMap: new Map([['annual sub', 8000]]),
-    rgSpendMap: new Map([['manual covered sub|rg-ai', 1000]]),
+    subSpendMap: new Map([
+      ['annual sub', 8000],
+      ['cross tenant sub', 11000],
+      ['ms_fabric', 83.3],
+      ['guid-only-sub', 6000],
+    ]),
+    rgSpendMap: new Map([['manual covered sub|rg-ai', 42000]]),
     effectiveMonth: '2026-12',
     ownerDirectory,
     fallbackEmails: ['finops-backup@coforge.com'],
     now,
   });
 
-  // id=1 skipped (manual sub override), id=5/6 ignored -> id=4 (110%), id=2 (84%), id=3 (80% via FOCUS spend/monthly normalized)
-  assert.equal(decEvaluations.length, 3);
+  // id=1 skipped (manual sub override), id=5/6 ignored -> id=4 (110%), id=2 (84%), id=3 (80%), id=8 (60%), id=7 (0%)
+  assert.equal(decEvaluations.length, 5);
 
   const crossItem = decEvaluations.find((e) => e.id === 4)!;
   assert.equal(crossItem.status, 'OVER_BUDGET');
@@ -212,7 +255,7 @@ function runSelfCheck() {
   const rgItem = decEvaluations.find((e) => e.id === 2)!;
   assert.equal(rgItem.scopeType, 'RESOURCE_GROUP');
   assert.equal(rgItem.resourceGroup, 'RG-AI');
-  assert.equal(rgItem.currentSpend, 42000); // same-month uses azureCurrentSpend
+  assert.equal(rgItem.currentSpend, 42000); // uses FOCUS rgSpendMap, ignoring stale azureCurrentSpend (99999)
   assert.equal(rgItem.percentUsed, 84);
   assert.equal(rgItem.thresholdCrossed, '75%');
   assert.deepEqual(rgItem.alertEmails, [
@@ -224,10 +267,22 @@ function runSelfCheck() {
   assert.ok(!rgItem.alertEmails.includes('rbac-should-not-merge@coforge.com'));
 
   const annualItem = decEvaluations.find((e) => e.id === 3)!;
-  // Because annualItem was synced in 2026-12 (same month), azureCurrentSpend (5000) vs amount (120000) = 4.2%
-  assert.equal(annualItem.currentSpend, 5000);
-  assert.equal(annualItem.monthlyBudget, 120000);
+  // Always uses FOCUS spend (8000) against monthly-normalized limit (120000 / 12 = 10000) = 80%
+  assert.equal(annualItem.currentSpend, 8000);
+  assert.equal(annualItem.monthlyBudget, 10000);
+  assert.equal(annualItem.percentUsed, 80);
+  assert.equal(annualItem.thresholdCrossed, '75%');
   assert.deepEqual(annualItem.alertEmails, ['annual-rbac@coforge.com']);
+
+  const msFabricItem = decEvaluations.find((e) => e.id === 7)!;
+  assert.equal(msFabricItem.currentSpend, 83.3);
+  assert.equal(msFabricItem.status, 'NORMAL');
+  assert.equal(msFabricItem.thresholdCrossed, null);
+
+  const guidItem = decEvaluations.find((e) => e.id === 8)!;
+  assert.equal(guidItem.currentSpend, 6000);
+  assert.equal(guidItem.percentUsed, 60);
+  assert.equal(guidItem.thresholdCrossed, '50%');
 
   // Historical-month evaluation (2026-11) -> falls back to FOCUS spend & normalized Annual->Monthly cap (10,000)
   const novEvaluations = buildSyncedAzureEvaluations({

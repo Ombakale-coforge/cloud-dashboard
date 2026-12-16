@@ -100,6 +100,36 @@ IF COL_LENGTH('dbo.azure_daily_burst_alerts', 'percent_of_prev_month') IS NULL
     ALTER TABLE [dbo].[azure_daily_burst_alerts] ADD [percent_of_prev_month] DECIMAL(10,2) NULL;
 IF COL_LENGTH('dbo.azure_daily_burst_alerts', 'min_cost_floor') IS NULL
     ALTER TABLE [dbo].[azure_daily_burst_alerts] ADD [min_cost_floor] DECIMAL(18,2) NULL;
+
+IF OBJECT_ID('dbo.alert_review_queue', 'U') IS NULL
+BEGIN
+    CREATE TABLE [dbo].[alert_review_queue] (
+        [id] INT IDENTITY(1,1) NOT NULL,
+        [run_date] CHAR(10) NOT NULL,
+        [alert_kind] NVARCHAR(32) NOT NULL,
+        [dedup_key] NVARCHAR(255) NOT NULL,
+        [cloud_provider] NVARCHAR(16) NOT NULL,
+        [account_id] NVARCHAR(128) NOT NULL,
+        [account_name] NVARCHAR(255) NOT NULL,
+        [budget_name] NVARCHAR(255) NULL,
+        [scope_label] NVARCHAR(255) NULL,
+        [evaluation_period] NVARCHAR(32) NOT NULL,
+        [metric_summary] NVARCHAR(512) NOT NULL,
+        [subject] NVARCHAR(512) NOT NULL,
+        [intended_to] NVARCHAR(1024) NOT NULL,
+        [intended_cc] NVARCHAR(1024) NULL,
+        [recipient_sources] NVARCHAR(255) NULL,
+        [used_fallback] BIT NOT NULL CONSTRAINT [DF_alert_review_queue_fallback] DEFAULT 0,
+        [html_content] NVARCHAR(MAX) NOT NULL,
+        [text_content] NVARCHAR(MAX) NULL,
+        [digest_sent] BIT NOT NULL CONSTRAINT [DF_alert_review_queue_sent] DEFAULT 0,
+        [digest_sent_at] DATETIME2 NULL,
+        [created_at] DATETIME2 NOT NULL CONSTRAINT [DF_alert_review_queue_created] DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT [PK_alert_review_queue] PRIMARY KEY CLUSTERED ([id])
+    );
+    CREATE UNIQUE NONCLUSTERED INDEX [alert_review_queue_unique] ON [dbo].[alert_review_queue]([run_date], [alert_kind], [dedup_key]);
+    CREATE NONCLUSTERED INDEX [alert_review_queue_run_date_idx] ON [dbo].[alert_review_queue]([run_date], [digest_sent]);
+END;
 `;
 
     await client.$executeRawUnsafe(ddl);

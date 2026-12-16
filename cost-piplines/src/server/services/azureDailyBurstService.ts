@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { prisma } from '../db.ts';
 import { ensureAlertTablesExist } from '../db-alert-tables.ts';
 import {
@@ -19,6 +22,17 @@ import {
   type AzureBudgetContactRow,
   type AzureSubscriptionOwnerEntry,
 } from './accountOwnershipService.ts';
+import {
+  type AlertDeliveryMode,
+  getAlertDeliveryMode,
+  isAlertReviewMode,
+  stageAlertForReview,
+} from './alertReviewService.ts';
+import { recordEmailAudit } from '../../logging/auditLogger.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BURST_LOG_DIR = path.resolve(__dirname, '../../alerts/logs');
 
 export interface ServiceUsageRow {
   subscriptionId: string;
@@ -80,11 +94,13 @@ export interface BurstNotificationResult {
 }
 
 export interface BurstEvaluationSummary {
+  deliveryMode: AlertDeliveryMode;
   evaluationDate: string;
   previousMonth: string;
   subscriptionsEvaluated: number;
   burstsDetected: number;
   emailsSent: number;
+  stagedCount: number;
   skippedAlreadySent: number;
   skippedNoRecipients: number;
   failedCount: number;
@@ -698,7 +714,7 @@ async function recordBurstAlertAudit(
     const canonicalSubId = cleanSubscriptionId(burst.subscriptionId) || burst.subscriptionId;
     const driversJson = JSON.stringify(burst.topDrivers);
     const recipientsStr = recipients.join(', ');
-    const sentBit = emailResult.sent ? 1 : 0;
+    const sentBit = emailResult.sent || emailResult.stagedForReview ? 1 : 0;
     const errMsg = emailResult.error ? emailResult.error.slice(0, 1000) : null;
 
     await prisma.$executeRaw`
@@ -807,10 +823,12 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
   const ccEmails = resolveGlobalAlertCcEmails(options?.ccEmail);
 
   let emailsSent = 0;
+  let stagedCount = 0;
   let skippedAlreadySent = 0;
   let skippedNoRecipients = 0;
   let failedCount = 0;
   const results: BurstNotificationResult[] = [];
+  const reviewMode = isAlertReviewMode();
 
   for (const burst of bursts) {
     const cleanId = cleanSubscriptionId(burst.subscriptionId);
@@ -846,6 +864,88 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
 
     const { subject, html, text } = buildDailyBurstEmailContent(burst, recipientInfo);
     const safeSub = burst.subscriptionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+    const previewFilename = `azure-daily-burst-${burst.evaluationDate}-${safeSub}-${Date.now()}.html`;
+
+    if (!dryRun && reviewMode) {
+      try {
+        if (!fs.existsSync(BURST_LOG_DIR)) fs.mkdirSync(BURST_LOG_DIR, { recursive: true });
+        const previewPath = path.join(BURST_LOG_DIR, previewFilename);
+        fs.writeFileSync(previewPath, html, 'utf-8');
+
+        const metricSummary = `${burst.percentOfPrevMonth.toFixed(1)}% of ${burst.previousMonth} (${burst.currentDayCost} / ${burst.previousMonthCost} ${burst.billingCurrency})`;
+        const stageRes = await stageAlertForReview({
+          alertKind: 'azure_daily_burst',
+          dedupKey: `${burst.evaluationDate}:${cleanId || burst.subscriptionId}`,
+          cloudProvider: 'azure',
+          accountId: burst.subscriptionId,
+          accountName: burst.subscriptionName,
+          budgetName: null,
+          scopeLabel: 'Subscription',
+          evaluationPeriod: burst.evaluationDate,
+          metricSummary,
+          subject,
+          intendedTo: recipientInfo.recipients,
+          intendedCc: ccEmails,
+          recipientSources: recipientInfo.sourcesUsed || [],
+          usedFallback: recipientInfo.usedFallback,
+          htmlContent: html,
+          textContent: text,
+        });
+
+        recordEmailAudit({
+          category: 'azure-daily-burst',
+          source: 'azureDailyBurstService',
+          to: recipientInfo.recipients,
+          cc: ccEmails,
+          subject,
+          transport: 'review-queue',
+          status: stageRes.staged ? 'staged' : 'failed',
+          ...(stageRes.error ? { error: stageRes.error } : {}),
+        });
+
+        const stagedResult: EmailDeliveryResult = {
+          sent: false,
+          stagedForReview: stageRes.staged,
+          previewed: true,
+          transport: 'review-queue',
+          recipients: recipientInfo.recipients,
+          subject,
+          previewPath,
+          ...(stageRes.error ? { error: stageRes.error } : {}),
+        };
+
+        await recordBurstAlertAudit(burst, recipientInfo.recipients, recipientInfo.usedFallback, stagedResult);
+        if (stageRes.staged) stagedCount++;
+        else failedCount++;
+
+        results.push({
+          burst,
+          recipients: recipientInfo.recipients,
+          usedFallback: recipientInfo.usedFallback,
+          emailResult: stagedResult,
+        });
+      } catch (err: any) {
+        failedCount++;
+        const failedResult: EmailDeliveryResult = {
+          sent: false,
+          stagedForReview: false,
+          previewed: false,
+          transport: 'review-queue',
+          recipients: recipientInfo.recipients,
+          subject,
+          previewPath: '',
+          error: err?.message || String(err),
+        };
+        await recordBurstAlertAudit(burst, recipientInfo.recipients, recipientInfo.usedFallback, failedResult);
+        results.push({
+          burst,
+          recipients: recipientInfo.recipients,
+          usedFallback: recipientInfo.usedFallback,
+          emailResult: failedResult,
+        });
+      }
+      continue;
+    }
 
     try {
       const emailResult = await deliverHtmlEmail({
@@ -854,7 +954,7 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
         subject,
         html,
         text,
-        previewFilename: `azure-daily-burst-${burst.evaluationDate}-${safeSub}-${Date.now()}.html`,
+        previewFilename,
         dryRun,
         auditCategory: 'azure-daily-burst',
         auditSource: 'azureDailyBurstService',
@@ -896,11 +996,13 @@ export async function evaluateAndNotifyAzureDailyBursts(options?: {
   }
 
   return {
+    deliveryMode: getAlertDeliveryMode(),
     evaluationDate,
     previousMonth,
     subscriptionsEvaluated,
     burstsDetected: bursts.length,
     emailsSent,
+    stagedCount,
     skippedAlreadySent,
     skippedNoRecipients,
     failedCount,
