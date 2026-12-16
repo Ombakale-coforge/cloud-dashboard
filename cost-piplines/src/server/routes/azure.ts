@@ -4,6 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../db.ts';
 import { categorizeAzureService } from './azure-categories.ts';
+import { getAzureArmSubscriptions, type ArmSubscriptionSummary } from '../services/accountOwnershipService.ts';
+
+function stripSubPrefix(v?: string | null): string {
+  return (v || '').trim().replace(/^\/?subscriptions\//i, '').replace(/\/+$/, '').toLowerCase();
+}
+
+function mapArmStateToStatus(state?: string | null): 'ACTIVE' | 'SUSPENDED' {
+  return (state || '').trim().toLowerCase() === 'enabled' ? 'ACTIVE' : 'SUSPENDED';
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -853,7 +862,10 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       endDate?: Date | null;
     }> = [];
 
-    const latestRun = await getLatestAzureReportRun();
+    const [latestRun, armSubs] = await Promise.all([
+      getLatestAzureReportRun(),
+      getAzureArmSubscriptions({ timeoutMs: 8000 }),
+    ]);
     if (latestRun && prisma) {
       try {
         const subRecords = await prisma.azureReportBySubscription.findMany({
@@ -908,7 +920,11 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
         budgetSubIdMap.set(normKey(b.subscriptionName), b.subscriptionId);
       }
       if (isActiveBudget(b)) {
-        if (b.subscriptionId) budgetedSubKeys.add(normKey(b.subscriptionId));
+        if (b.subscriptionId) {
+          budgetedSubKeys.add(normKey(b.subscriptionId));
+          const bareBudgetId = stripSubPrefix(b.subscriptionId);
+          if (bareBudgetId) budgetedSubKeys.add(bareBudgetId);
+        }
         if (b.subscriptionName) budgetedSubKeys.add(normKey(b.subscriptionName));
       }
     }
@@ -972,6 +988,22 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       }
     }
 
+    const armByBareId = new Map<string, ArmSubscriptionSummary>();
+    const armNameCounts = new Map<string, number>();
+    for (const arm of armSubs) {
+      armByBareId.set(arm.subscriptionId, arm);
+      const nk = normKey(arm.name);
+      if (nk) armNameCounts.set(nk, (armNameCounts.get(nk) || 0) + 1);
+    }
+    const armByUniqueName = new Map<string, ArmSubscriptionSummary>();
+    for (const arm of armSubs) {
+      const nk = normKey(arm.name);
+      if (nk && armNameCounts.get(nk) === 1) {
+        armByUniqueName.set(nk, arm);
+      }
+    }
+    const billedSubNameSet = new Set(records.map((r) => normKey(r.subscription)));
+
     const rawAccounts = subNames.map((name, idx) => {
       const currRec = records.find((r) => r.subscription === name && r.month === effectiveMonth);
       const prevRec = records.find((r) => r.subscription === name && r.month === prevMonthStr);
@@ -981,12 +1013,22 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       const momChangePercent = previousSpend > 0 ? Number(((diff / previousSpend) * 100).toFixed(1)) : 0;
 
       const key = normKey(name);
-      const hasBudget = budgetedSubKeys.has(key);
-      const budgetStatus: 'Budgeted' | 'Unbudgeted' = hasBudget ? 'Budgeted' : 'Unbudgeted';
+      const armFromUniqueName = armByUniqueName.get(key);
       const subId =
         subRealIdMap.get(key) ||
         budgetSubIdMap.get(key) ||
-        (name.startsWith('/subscriptions/') ? name : `sub-${idx + 1}`);
+        (armFromUniqueName ? `/subscriptions/${armFromUniqueName.subscriptionId}` : (name.startsWith('/subscriptions/') ? name : `sub-${idx + 1}`));
+      const bareSubId = stripSubPrefix(subId);
+      const hasBudget =
+        budgetedSubKeys.has(key) ||
+        budgetedSubKeys.has(normKey(subId)) ||
+        (Boolean(bareSubId) && budgetedSubKeys.has(bareSubId));
+      const budgetStatus: 'Budgeted' | 'Unbudgeted' = hasBudget ? 'Budgeted' : 'Unbudgeted';
+      const hasRealGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(bareSubId);
+      const matchedArm = armByBareId.get(bareSubId) || (!hasRealGuid ? armFromUniqueName : undefined);
+      const armDisplayName = matchedArm && normKey(matchedArm.name) !== key ? matchedArm.name : null;
+      const status = matchedArm ? mapArmStateToStatus(matchedArm.state) : 'ACTIVE';
+      const hasBillingData = billedSubNameSet.has(key);
       const topCostDriver =
         subTopDriverMax.get(key)?.service ||
         subTopDriverMax.get(normKey(subId))?.service ||
@@ -995,7 +1037,8 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       return {
         linkedAccountId: subId,
         accountName: name,
-        status: 'ACTIVE',
+        armDisplayName,
+        status,
         selectedMonth: effectiveMonth,
         currentSpend: Number(currentSpend.toFixed(2)),
         previousSpend: Number(previousSpend.toFixed(2)),
@@ -1003,6 +1046,7 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
         hasBudget,
         budgetStatus,
         topCostDriver,
+        hasBillingData,
       };
     });
 
@@ -1024,6 +1068,15 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
         if (existing.accountName.startsWith('/subscriptions/') && !acc.accountName.startsWith('/subscriptions/')) {
           existing.accountName = acc.accountName;
         }
+        if (!existing.armDisplayName && acc.armDisplayName) {
+          existing.armDisplayName = acc.armDisplayName;
+        }
+        if (acc.status === 'SUSPENDED') {
+          existing.status = 'SUSPENDED';
+        }
+        if (acc.hasBillingData) {
+          existing.hasBillingData = true;
+        }
         if (acc.hasBudget) {
           existing.hasBudget = true;
           existing.budgetStatus = 'Budgeted';
@@ -1034,8 +1087,62 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       }
     }
 
+    // Integrate ARM-only subscriptions from Azure Resource Graph so Admin search covers DB + API
+    const seenBareIds = new Set<string>();
+    const seenSyntheticNames = new Set<string>();
+    for (const acc of mergedById.values()) {
+      const bare = stripSubPrefix(acc.linkedAccountId);
+      if (bare && !/^sub-\d+$/i.test(bare)) {
+        seenBareIds.add(bare);
+      } else if (acc.accountName) {
+        seenSyntheticNames.add(normKey(acc.accountName));
+      }
+    }
+    for (const arm of armSubs) {
+      const armNameKey = normKey(arm.name);
+      if (seenBareIds.has(arm.subscriptionId)) {
+        continue;
+      }
+      if (armNameKey && seenSyntheticNames.has(armNameKey)) {
+        seenSyntheticNames.delete(armNameKey);
+        continue;
+      }
+      const prefixedId = `/subscriptions/${arm.subscriptionId}`;
+      const hasBudget =
+        budgetedSubKeys.has(arm.subscriptionId) ||
+        budgetedSubKeys.has(normKey(prefixedId)) ||
+        Boolean(armNameKey && armByUniqueName.has(armNameKey) && budgetedSubKeys.has(armNameKey));
+      mergedById.set(normKey(prefixedId), {
+        linkedAccountId: prefixedId,
+        accountName: arm.name,
+        armDisplayName: null,
+        status: mapArmStateToStatus(arm.state),
+        selectedMonth: effectiveMonth,
+        currentSpend: 0,
+        previousSpend: 0,
+        momChangePercent: 0,
+        hasBudget,
+        budgetStatus: hasBudget ? 'Budgeted' : 'Unbudgeted',
+        topCostDriver: 'None recorded',
+        hasBillingData: false,
+      });
+      seenBareIds.add(arm.subscriptionId);
+    }
+
     const accounts = Array.from(mergedById.values());
-    accounts.sort((a, b) => b.currentSpend - a.currentSpend);
+    accounts.sort(
+      (a, b) =>
+        b.currentSpend - a.currentSpend ||
+        Number(b.hasBillingData) - Number(a.hasBillingData) ||
+        a.accountName.localeCompare(b.accountName)
+    );
+
+    const activeAccountsCount = accounts.filter((a) => a.status === 'ACTIVE').length;
+    const suspendedAccountsCount = accounts.length - activeAccountsCount;
+    const billedAccountsCount = accounts.filter((a) => a.hasBillingData).length;
+    const armOnlyAccountsCount = accounts.length - billedAccountsCount;
+    const budgetedBilledCount = accounts.filter((a) => a.hasBillingData && a.hasBudget).length;
+    const unbudgetedBilledCount = billedAccountsCount - budgetedBilledCount;
 
     return res.json({
       rootAccount: {
@@ -1045,10 +1152,14 @@ router.get('/linked-accounts', async (req: Request, res: Response) => {
       },
       selectedMonth: effectiveMonth,
       totalLinkedAccounts: accounts.length,
-      activeAccountsCount: accounts.length,
-      suspendedAccountsCount: 0,
+      activeAccountsCount,
+      suspendedAccountsCount,
+      billedAccountsCount,
+      armOnlyAccountsCount,
       budgetedCount: accounts.filter((a) => a.hasBudget).length,
       unbudgetedCount: accounts.filter((a) => !a.hasBudget).length,
+      budgetedBilledCount,
+      unbudgetedBilledCount,
       totalSpend: Number(accounts.reduce((sum, a) => sum + a.currentSpend, 0).toFixed(2)),
       accounts,
     });
@@ -1075,7 +1186,10 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
       amount?: any;
       endDate?: Date | null;
     }> = [];
-    const latestRun = await getLatestAzureReportRun();
+    const [latestRun, detailArmSubs] = await Promise.all([
+      getLatestAzureReportRun(),
+      getAzureArmSubscriptions({ timeoutMs: 8000 }),
+    ]);
     if (latestRun && prisma) {
       try {
         const subRecords = await prisma.azureReportBySubscription.findMany({
@@ -1189,10 +1303,27 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
       }
     }
 
+    // 5. Fallback to ARM metadata for name/state if not yet resolved (e.g., direct GUID URL with no ?name=)
+    const bareParamIdCheck = stripSubPrefix(linkedAccountId);
+    const bareTargetId = stripSubPrefix(resolvedId || linkedAccountId);
+    const isGuidParam = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(bareParamIdCheck);
+    const matchedArmDetail =
+      detailArmSubs.find((a) => a.subscriptionId === bareTargetId || a.subscriptionId === bareParamIdCheck) ||
+      (!isGuidParam && resolvedName
+        ? (() => {
+            const matches = detailArmSubs.filter((a) => normKey(a.name) === normKey(resolvedName));
+            return matches.length === 1 ? matches[0] : undefined;
+          })()
+        : undefined);
+    if (!resolvedName && matchedArmDetail?.name) {
+      resolvedName = matchedArmDetail.name;
+    }
+
     // Final resolution: never force a hardcoded default migration subscription
     const accountName = resolvedName || reportSubscriptionName || decodeURIComponent(linkedAccountId);
     const cleanSubId = resolvedId || linkedAccountId;
     const effectiveReportName = reportSubscriptionName || accountName;
+    const accountStatus = matchedArmDetail ? mapArmStateToStatus(matchedArmDetail.state) : 'ACTIVE';
 
     // Historical spend strictly filtered by resolved subscription
     const historicalMonthlySpend = records
@@ -1482,7 +1613,7 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
       : 'ok';
     const availabilityMessage =
       availabilityReason === 'not_in_db'
-        ? 'No billing or usage records were found for this subscription in the FinOps database. Only subscriptions with billed usage synced by the daily FOCUS pipeline have cost analytics.'
+        ? 'No cost data for this subscription exists in the database.'
         : availabilityReason === 'no_data_for_selected_month'
         ? `No billing records are recorded yet in the database for ${effectiveMonth}. Historical billing data from prior months is shown below.`
         : null;
@@ -1490,14 +1621,14 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
     const hasBudget = matchedBudget ? matchedBudget.status === 'BUDGETED' : false;
     const budgetStatus: 'Budgeted' | 'Unbudgeted' = hasBudget ? 'Budgeted' : 'Unbudgeted';
     const topCostDriver = !hasDbData
-      ? 'No billing data'
+      ? 'None'
       : services[0]?.service || (currentSpend > 0 ? 'Cloud Infrastructure' : 'None recorded');
 
     return res.json({
       account: {
         linkedAccountId: cleanSubId,
         accountName,
-        status: 'ACTIVE',
+        status: accountStatus,
         rootAccount: {
           id: 'azure-root',
           name: 'Coforge Limited',
@@ -1511,13 +1642,21 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
         reason: availabilityReason,
         message: availabilityMessage,
       },
-      financials: {
-        currentMonth: effectiveMonth,
-        currentSpend: Number(currentSpend.toFixed(2)),
-        previousSpend: Number(previousSpend.toFixed(2)),
-        momChangePercent,
-        historicalMonthlySpend,
-      },
+      financials: hasDbData
+        ? {
+            currentMonth: effectiveMonth,
+            currentSpend: Number(currentSpend.toFixed(2)),
+            previousSpend: Number(previousSpend.toFixed(2)),
+            momChangePercent,
+            historicalMonthlySpend,
+          }
+        : {
+            currentMonth: effectiveMonth,
+            currentSpend: 0,
+            previousSpend: 0,
+            momChangePercent: 0,
+            historicalMonthlySpend: [],
+          },
       variance: hasDbData
         ? {
             mean: Number(mean.toFixed(2)),
@@ -1527,7 +1666,14 @@ router.get('/linked-accounts/:linkedAccountId', async (req: Request, res: Respon
             latestVsMeanPct: mean > 0 ? Number((((currentSpend - mean) / mean) * 100).toFixed(1)) : 0,
             volatilityCategory: stdDev / (mean || 1) > 0.5 ? 'Volatile' : 'Moderate',
           }
-        : null,
+        : {
+            mean: 0,
+            stdDev: 0,
+            min: 0,
+            max: 0,
+            latestVsMeanPct: 0,
+            volatilityCategory: 'None',
+          },
       governance: {
         hasBudget,
         status: budgetStatus,

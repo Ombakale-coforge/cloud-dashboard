@@ -45,6 +45,7 @@ import { formatAzureUsd } from "@/lib/azureCurrency";
 interface AzureSubscriptionItem {
   linkedAccountId: string;
   accountName: string;
+  armDisplayName?: string | null;
   status: string;
   selectedMonth: string;
   currentSpend: number;
@@ -53,6 +54,7 @@ interface AzureSubscriptionItem {
   hasBudget: boolean;
   budgetStatus: "Budgeted" | "Unbudgeted";
   topCostDriver: string;
+  hasBillingData?: boolean;
 }
 
 interface AzureApiResponse {
@@ -65,8 +67,12 @@ interface AzureApiResponse {
   totalLinkedAccounts: number;
   activeAccountsCount: number;
   suspendedAccountsCount: number;
+  billedAccountsCount?: number;
+  armOnlyAccountsCount?: number;
   budgetedCount: number;
   unbudgetedCount: number;
+  budgetedBilledCount?: number;
+  unbudgetedBilledCount?: number;
   totalSpend: number;
   accounts: AzureSubscriptionItem[];
 }
@@ -217,6 +223,7 @@ export function AzureSubscriptionsPage() {
       list = list.filter(
         (a) =>
           a.accountName.toLowerCase().includes(q) ||
+          (a.armDisplayName || "").toLowerCase().includes(q) ||
           a.linkedAccountId.toLowerCase().includes(q) ||
           a.topCostDriver.toLowerCase().includes(q)
       );
@@ -350,7 +357,7 @@ export function AzureSubscriptionsPage() {
                     {fmt(data.totalSpend)}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 pt-0.5">
-                    Across {data.activeAccountsCount} subscriptions
+                    Across {data.billedAccountsCount ?? data.activeAccountsCount} billed subscriptions
                   </p>
                 </div>
                 <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
@@ -366,20 +373,29 @@ export function AzureSubscriptionsPage() {
                   <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                     BUDGET COVERAGE
                   </p>
-                  <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                    {data.activeAccountsCount > 0
-                      ? `${((data.budgetedCount / data.activeAccountsCount) * 100).toFixed(1)}%`
-                      : "0%"}
-                  </h3>
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground pt-0.5">
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                      {data.budgetedCount} budgeted
-                    </span>
-                    <span>•</span>
-                    <span className="text-amber-600 dark:text-amber-400 font-medium">
-                      {data.unbudgetedCount} unbudgeted
-                    </span>
-                  </div>
+                  {(() => {
+                    const coverageDenom = data.billedAccountsCount ?? data.activeAccountsCount;
+                    const coverageNum = data.budgetedBilledCount ?? data.budgetedCount;
+                    const coverageUnbudgeted = data.unbudgetedBilledCount ?? data.unbudgetedCount;
+                    return (
+                      <>
+                        <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                          {coverageDenom > 0
+                            ? `${((coverageNum / coverageDenom) * 100).toFixed(1)}%`
+                            : "0%"}
+                        </h3>
+                        <div className="flex items-center gap-2 text-xs text-muted-foreground pt-0.5">
+                          <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                            {coverageNum} budgeted
+                          </span>
+                          <span>•</span>
+                          <span className="text-amber-600 dark:text-amber-400 font-medium">
+                            {coverageUnbudgeted} unbudgeted
+                          </span>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
                 <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-sky-50 text-sky-600 dark:bg-sky-950/50 dark:text-sky-400">
                   <PieChart className="h-5 w-5" />
@@ -608,6 +624,11 @@ export function AzureSubscriptionsPage() {
                             >
                               {acc.accountName}
                             </Link>
+                            {acc.armDisplayName && (
+                              <span className="text-[10px] text-muted-foreground">
+                                ARM: {acc.armDisplayName}
+                              </span>
+                            )}
                             <div className="flex items-center gap-1.5 mt-0.5 text-muted-foreground text-[11px] font-mono">
                               <Link
                                 to={`/azure/subscriptions/${encodeURIComponent((acc.linkedAccountId || "").replace(/^\/?subscriptions\//i, ""))}${selectedMonth ? `?month=${encodeURIComponent(selectedMonth)}` : ""}${acc.accountName ? `${selectedMonth ? "&" : "?"}name=${encodeURIComponent(acc.accountName)}` : ""}`}

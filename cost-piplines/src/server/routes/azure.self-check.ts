@@ -360,7 +360,7 @@ async function runDbAndRouteTests() {
       'Historical month should pull from azure_report_by_resource_group rather than repeating latest Azure currentSpend'
     );
 
-    // 6. Linked accounts & subscription detail
+    // 6. Linked accounts & subscription detail (DB + ARM integrated)
     const la = await getJson(baseUrl, `/api/azure/linked-accounts?month=${latestMonth}`);
     assert.equal(la.status, 200);
     const laAccounts = la.body.accounts as Array<any>;
@@ -370,6 +370,31 @@ async function runDbAndRouteTests() {
       .map((a) => String(a.linkedAccountId))
       .filter((id) => id.startsWith('/subscriptions/'));
     assert.equal(subPathIds.length, new Set(subPathIds.map((id) => id.toLowerCase())).size, 'Duplicate /subscriptions/ IDs in linked-accounts');
+    assert.equal(
+      (la.body.billedAccountsCount ?? 0) + (la.body.armOnlyAccountsCount ?? 0),
+      la.body.totalLinkedAccounts,
+      'billedAccountsCount + armOnlyAccountsCount must equal totalLinkedAccounts'
+    );
+
+    const copasysUsDir = laAccounts.find(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/cc189529-847d-4bdc-9e2f-16475f5e0228'
+    );
+    assert.ok(copasysUsDir, 'Expected ARM-only DP - Copasys - US in integrated Admin directory');
+    assert.equal(copasysUsDir.accountName, 'DP - Copasys - US');
+    assert.equal(copasysUsDir.hasBillingData, false);
+    assert.equal(copasysUsDir.currentSpend, 0);
+
+    const smartpropDir = laAccounts.find(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/1a409754-acf8-4208-a203-611f351c4445'
+    );
+    assert.ok(smartpropDir, 'Expected cross-tenant DB-only COPASYS -SMARTPROP in Admin directory');
+    assert.equal(smartpropDir.hasBillingData, true);
+
+    const renamedMatches = laAccounts.filter(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/6bfa6cfc-4d26-4cff-b77c-33f0ac6c3d7f'
+    );
+    assert.equal(renamedMatches.length, 1, 'Renamed subscription 6bfa6cfc-... must appear exactly once');
+    assert.equal(renamedMatches[0].armDisplayName, 'OBONDASHBOARD-PRD-Subscription');
 
     const activeSubAcc =
       laAccounts.find(
@@ -405,19 +430,24 @@ async function runDbAndRouteTests() {
     assert.equal(zeroDetail.body.liveAzure.services.length, 0, 'Zero-spend sub must not leak tenant-wide services');
     assert.equal(zeroDetail.body.liveAzure.available, false, 'Zero-spend sub must report liveAzure.available=false');
 
+    // ARM-only subscription detail (without ?name=) must resolve ARM name & return all zeros
     const absentSubDetail = await getJson(
       baseUrl,
-      `/api/azure/linked-accounts/cc189529-847d-4bdc-9e2f-16475f5e0228?name=${encodeURIComponent('DP - Copasys - US')}&month=${latestMonth}`
+      `/api/azure/linked-accounts/cc189529-847d-4bdc-9e2f-16475f5e0228?month=${latestMonth}`
     );
     assert.equal(absentSubDetail.status, 200);
+    assert.equal(absentSubDetail.body.account.accountName, 'DP - Copasys - US');
+    assert.equal(absentSubDetail.body.account.status, 'ACTIVE');
     assert.equal(absentSubDetail.body.financials.currentSpend, 0);
-    assert.equal(absentSubDetail.body.variance, null);
+    assert.equal(absentSubDetail.body.financials.previousSpend, 0);
+    assert.equal(absentSubDetail.body.variance?.mean, 0);
+    assert.equal(absentSubDetail.body.variance?.volatilityCategory, 'None');
     assert.equal(absentSubDetail.body.dataAvailability?.hasDbData, false);
     assert.equal(absentSubDetail.body.dataAvailability?.reason, 'not_in_db');
     assert.equal(absentSubDetail.body.liveAzure.services.length, 0);
     assert.equal(absentSubDetail.body.liveAzure.regions.length, 0);
     assert.equal(absentSubDetail.body.liveAzure.available, false);
-    assert.equal(absentSubDetail.body.governance.topCostDriver, 'No billing data');
+    assert.equal(absentSubDetail.body.governance.topCostDriver, 'None');
 
     // Renamed subscription regression check (ARM OBONDASHBOARD-PRD-Subscription <-> FOCUS SCCC-POC-Subscription)
     const renamedDetail = await getJson(
