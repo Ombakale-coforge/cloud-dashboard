@@ -172,6 +172,8 @@ interface SpendItem {
 }
 
 interface ExceededItem {
+  provider?: "aws" | "azure" | "gcp";
+  owner?: { name?: string | null; email?: string | null; wbs?: string | null };
   name: string;
   id?: string;
   spend: number;
@@ -314,6 +316,7 @@ function TopExceededTable({
   page,
   onPageChange,
   emptyText = "No accounts exceeding budget limits",
+  onSelect,
 }: {
   title: string;
   items: ExceededItem[];
@@ -321,6 +324,7 @@ function TopExceededTable({
   page: number;
   onPageChange: (p: number) => void;
   emptyText?: string;
+  onSelect?: (item: ExceededItem) => void;
 }) {
   const ITEMS_PER_PAGE = 5;
   const totalPages = Math.max(1, Math.ceil(items.length / ITEMS_PER_PAGE));
@@ -348,7 +352,15 @@ function TopExceededTable({
             const pct = b.utilizationPct;
 
             return (
-              <div key={i} className="py-1.5 flex flex-col justify-center space-y-1">
+              <div
+                key={i}
+                className={`py-1.5 flex flex-col justify-center space-y-1 ${onSelect ? "cursor-pointer hover:bg-rose-50/60 dark:hover:bg-rose-950/20" : ""}`}
+                onClick={(e) => {
+                  if (!onSelect) return;
+                  if ((e.target as HTMLElement).closest("a,button")) return;
+                  onSelect(b);
+                }}
+              >
                 <div className="flex items-center justify-between gap-2">
                   {b.href ? (
                     <Link
@@ -559,7 +571,30 @@ export function MultiCloudOverviewPage() {
   const [pageGcpSpend, setPageGcpSpend] = useState(1);
   const [pageGcpExceeded, setPageGcpExceeded] = useState(1);
 
-  const [awsAccountMap, setAwsAccountMap] = useState<Map<string, { id: string; rootAccount: string }>>(new Map());
+  const [awsAccountMap, setAwsAccountMap] = useState<Map<string, { id: string; rootAccount: string; ownerName?: string | null; email?: string | null; wbsCode?: string | null }>>(new Map());
+  const [selectedExceeded, setSelectedExceeded] = useState<ExceededItem | null>(null);
+  const [exceededNotes, setExceededNotes] = useState<Record<string, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("overBudgetAccountNotes") || "{}");
+    } catch {
+      return {};
+    }
+  });
+  const updateExceededNote = (key: string, text: string) => {
+    setExceededNotes((prev) => {
+      const next = { ...prev };
+      if (text.trim()) next[key] = text;
+      else delete next[key];
+      localStorage.setItem("overBudgetAccountNotes", JSON.stringify(next));
+      return next;
+    });
+  };
+  const exceededKey = (it: ExceededItem) => `${it.provider}:${it.id || it.name}`;
+  const pickOwner = (row: any) => ({
+    name: row?.ownerName ?? row?.Owner ?? row?.owner ?? row?.["Owner Name"] ?? null,
+    email: row?.email ?? row?.ownerEmail ?? row?.Email ?? row?.["Owner Email"] ?? null,
+    wbs: row?.wbsCode ?? row?.WBS ?? row?.["WBS Code"] ?? null,
+  });
 
   useEffect(() => {
     const accIds = awsAccounts.length > 0 ? awsAccounts.map((a) => a.id) : ["account-1", "account-2"];
@@ -570,7 +605,7 @@ export function MultiCloudOverviewPage() {
           .catch(() => null)
       )
     ).then((results) => {
-      const m = new Map<string, { id: string; rootAccount: string }>();
+      const m = new Map<string, { id: string; rootAccount: string; ownerName?: string | null; email?: string | null; wbsCode?: string | null }>();
       const normalize = (s: string) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
       const metaTokens = new Set([
         "csa", "dap", "gbl", "ind", "us", "uk", "eu", "apac", "bfs", "ins", "tvl", "oth",
@@ -588,7 +623,7 @@ export function MultiCloudOverviewPage() {
         const rootAcc = data.rootAccount?.id || "account-1";
         data.accounts.forEach((acc: any) => {
           if (!acc.linkedAccountId) return;
-          const val = { id: String(acc.linkedAccountId).trim(), rootAccount: rootAcc };
+          const val = { id: String(acc.linkedAccountId).trim(), rootAccount: rootAcc, ownerName: acc.ownerName, email: acc.email, wbsCode: acc.wbsCode };
           const id = String(acc.linkedAccountId).trim();
           m.set(id, val);
           if (acc.accountName) {
@@ -696,6 +731,11 @@ export function MultiCloudOverviewPage() {
       const isExceeded = b["Threshold Status"]?.toLowerCase().includes("exceeded") || pct >= 100;
       if (isExceeded) {
         list.push({
+          provider: "aws",
+          owner: (() => {
+            const o = awsAccountMap.get(String(id).trim()) || awsAccountMap.get(name.toLowerCase().trim());
+            return { name: o?.ownerName, email: o?.email, wbs: o?.wbsCode };
+          })(),
           name,
           id,
           spend,
@@ -812,6 +852,8 @@ export function MultiCloudOverviewPage() {
       const isExceeded = b.Status === "Exceeded" || pct >= 100;
       if (isExceeded) {
         list.push({
+          provider: "azure",
+          owner: pickOwner(b),
           name,
           id,
           spend,
@@ -899,6 +941,8 @@ export function MultiCloudOverviewPage() {
       if (isExceeded && limit > 0) {
         seen.add(id || name);
         list.push({
+          provider: "gcp",
+          owner: pickOwner(p),
           name,
           id,
           spend,
@@ -919,6 +963,8 @@ export function MultiCloudOverviewPage() {
       const isExceeded = b.Status === "Exceeded" || pct >= 100;
       if (isExceeded && limit > 0) {
         list.push({
+          provider: "gcp",
+          owner: pickOwner(b),
           name,
           id,
           spend,
@@ -1203,6 +1249,7 @@ export function MultiCloudOverviewPage() {
                   page={pageAwsExceeded}
                   onPageChange={setPageAwsExceeded}
                   emptyText="No accounts exceeding budget limits"
+                  onSelect={isAdmin ? setSelectedExceeded : undefined}
                 />
               </div>
             </div>
@@ -1343,6 +1390,7 @@ export function MultiCloudOverviewPage() {
                   page={pageAzureExceeded}
                   onPageChange={setPageAzureExceeded}
                   emptyText="No subscriptions exceeding budget limits"
+                  onSelect={isAdmin ? setSelectedExceeded : undefined}
                 />
               </div>
             </div>
@@ -1507,6 +1555,7 @@ export function MultiCloudOverviewPage() {
                   page={pageGcpExceeded}
                   onPageChange={setPageGcpExceeded}
                   emptyText="No projects exceeding budget limits"
+                  onSelect={isAdmin ? setSelectedExceeded : undefined}
                 />
               </div>
             </div>
@@ -1518,6 +1567,62 @@ export function MultiCloudOverviewPage() {
           {/* ================================================================= */}
           <ManualBudgetAlertsSection defaultProvider="all" />
         </main>
+
+        {/* Admin Requests Modal */}
+        {isAdmin && selectedExceeded && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setSelectedExceeded(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-lg bg-background border shadow-xl p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between">
+                <div>
+                  <h3 className="font-semibold text-sm">{selectedExceeded.name}</h3>
+                  <p className="text-[11px] font-mono text-muted-foreground">
+                    {(selectedExceeded.provider || "").toUpperCase()} · {selectedExceeded.id || "—"}
+                  </p>
+                </div>
+                <button className="text-muted-foreground hover:text-foreground text-lg leading-none" onClick={() => setSelectedExceeded(null)}>
+                  ×
+                </button>
+              </div>
+              <div className="rounded-md border border-rose-300 bg-rose-50 dark:bg-rose-950/30 p-3 text-xs flex justify-between">
+                <span>Over budget ({selectedExceeded.utilizationPct}%)</span>
+                <span className="font-mono font-semibold">
+                  ${Number(selectedExceeded.spend || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })} / ${Number(selectedExceeded.budgetLimit || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                </span>
+              </div>
+              <div className="text-xs space-y-1">
+                <div className="font-semibold uppercase tracking-wider text-muted-foreground text-[10px]">Owner details</div>
+                <div><span className="text-muted-foreground">Name: </span>{selectedExceeded.owner?.name || "Unassigned"}</div>
+                <div><span className="text-muted-foreground">Email: </span>{selectedExceeded.owner?.email || "N/A"}</div>
+                <div><span className="text-muted-foreground">WBS Code: </span>{selectedExceeded.owner?.wbs || "N/A"}</div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="font-semibold uppercase tracking-wider text-muted-foreground text-[10px]">Note</label>
+                <textarea
+                  className="w-full rounded-md border bg-background p-2 text-xs min-h-[80px]"
+                  placeholder="e.g. Contacted owner, trying to fix"
+                  value={exceededNotes[exceededKey(selectedExceeded)] || ""}
+                  onChange={(e) => updateExceededNote(exceededKey(selectedExceeded), e.target.value)}
+                />
+                <div className="flex justify-between items-center">
+                  <span className="text-[10px] text-muted-foreground">Saved automatically</span>
+                  <button
+                    className="text-xs px-3 py-1 rounded-md border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                    disabled={!exceededNotes[exceededKey(selectedExceeded)]}
+                    onClick={() => updateExceededNote(exceededKey(selectedExceeded), "")}
+                  >
+                    Dispute
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Admin Requests Modal */}
         <AdminRequestsModal
