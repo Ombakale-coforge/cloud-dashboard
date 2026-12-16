@@ -46,6 +46,7 @@ import {
   type EnrichedAccountBudget,
   type ExternalBudgetTrigger,
 } from "@/components/ManualBudgetAlertsSection";
+import { matchBudgetToAccount } from "@/lib/budgetMatcher";
 
 interface LinkedAccountItem {
   linkedAccountId: string;
@@ -56,6 +57,7 @@ interface LinkedAccountItem {
   previousSpend: number;
   momChangePercent: number;
   hasBudget: boolean;
+  budgetAmount?: number | null;
   budgetStatus: "Budgeted" | "Unbudgeted" | "Closed";
   topCostDriver: string;
   createdAt?: string | null;
@@ -300,9 +302,31 @@ export function LinkedAccountsPage() {
               isCreatedCurrentWeek = dt >= weekBounds.weekStart && dt <= weekBounds.weekEnd;
             }
           }
+          let budgetAmount: number | null = (acc as any).budgetAmount ?? null;
+          if (budgetAmount == null && hasBudget && Array.isArray(budgetsList)) {
+            const m = matchBudgetToAccount(
+              acc.accountName,
+              0,
+              [{ id: acc.linkedAccountId, name: acc.accountName, currentSpend: acc.currentSpend }]
+            );
+            if (m) {
+              budgetAmount = budgetsList
+                .filter((b: any) => {
+                  const bm = matchBudgetToAccount(
+                    b["Budget Name"] || "",
+                    Number(b["Current Used"] ?? b["Current Spend"] ?? 0),
+                    [{ id: acc.linkedAccountId, name: acc.accountName, currentSpend: acc.currentSpend }]
+                  );
+                  return !!bm;
+                })
+                .reduce((s: number, b: any) => s + Number(b.Limit ?? b["Budget Limit"] ?? 0), 0);
+              if (!budgetAmount) budgetAmount = null;
+            }
+          }
           return {
             ...acc,
             hasBudget,
+            budgetAmount,
             isCreatedCurrentWeek,
             budgetStatus: !isActive ? "Closed" : hasBudget ? "Budgeted" : "Unbudgeted",
           };
@@ -1047,6 +1071,9 @@ export function LinkedAccountsPage() {
                     <TableHead className="py-3 px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider text-right w-[110px]">
                       Prior Spend
                     </TableHead>
+                    <TableHead className="py-3 px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider text-right w-[110px]">
+                      Budget
+                    </TableHead>
                     <TableHead className="py-3 px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider text-right w-[100px]">
                       MoM Variance
                     </TableHead>
@@ -1177,6 +1204,19 @@ export function LinkedAccountsPage() {
                         {/* Previous Spend */}
                         <TableCell className="py-3 px-4 text-right whitespace-nowrap text-muted-foreground text-xs font-medium font-mono">
                           {fmt(acc.previousSpend)}
+                        </TableCell>
+
+                        {/* Budget */}
+                        <TableCell className="py-3 px-4 text-right whitespace-nowrap text-xs font-semibold font-mono text-foreground">
+                          {(() => {
+                            const manual = findManualBudgetForAccount(acc);
+                            const amt = manual?.monthlyBudget ?? acc.budgetAmount;
+                            return amt != null && amt > 0 ? (
+                              fmt(amt)
+                            ) : (
+                              <span className="text-muted-foreground font-normal">—</span>
+                            );
+                          })()}
                         </TableCell>
 
                         {/* MoM Variance */}
