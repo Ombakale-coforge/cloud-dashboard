@@ -19,7 +19,12 @@ import {
   resolveAccountSpecificTopServices,
   sendAccountUsageEmail,
 } from './server/services/accountBudgetService.ts';
-import { startPipelineRunCapture } from './logging/auditLogger.ts';
+import {
+  getJobToggleEnvVar,
+  isScheduledJobEnabled,
+  startPipelineRunCapture,
+  type PipelineRunCapture,
+} from './logging/auditLogger.ts';
 
 const VALID_PROVIDERS = new Set(['all', 'aws', 'azure', 'gcp']);
 
@@ -139,14 +144,27 @@ async function runDailyInstantMode(provider: string, month: string | undefined, 
 }
 
 async function main() {
-  const runCapture = startPipelineRunCapture('daily-budget-emails', {
-    command: `src/send_daily_budget_emails.ts ${process.argv.slice(2).join(' ')}`.trim(),
-  });
+  let runCapture: PipelineRunCapture | null = null;
   let exitCode = 0;
   let dryRun = false;
   try {
     const parsed = parseCliArgs();
     dryRun = parsed.dryRun;
+    const enabled = isScheduledJobEnabled('daily-budget-emails');
+    const toggleEnv = getJobToggleEnvVar('daily-budget-emails');
+
+    if (!enabled && !dryRun) {
+      console.log(`[DailyBudgetEmails] Skipped: daily-budget-emails is disabled via ${toggleEnv}=false.`);
+      return;
+    }
+    if (!enabled && dryRun) {
+      console.log(`[DailyBudgetEmails] Note: ${toggleEnv}=false in .env (running preview because --dry-run was requested).`);
+    }
+
+    runCapture = startPipelineRunCapture('daily-budget-emails', {
+      command: `src/send_daily_budget_emails.ts ${process.argv.slice(2).join(' ')}`.trim(),
+    });
+
     const { thresholdsOnly, provider, month } = parsed;
     console.log(
       `[DailyBudgetEmails] Started (${new Date().toISOString()}) | mode=${
@@ -161,7 +179,7 @@ async function main() {
     console.error('[DailyBudgetEmails] Fatal error:', err?.message || err);
     exitCode = 1;
   } finally {
-    runCapture.finish({ exitCode, dryRun });
+    runCapture?.finish({ exitCode, dryRun });
     if (typeof prisma?.$disconnect === 'function') {
       await prisma.$disconnect().catch(() => {});
     }

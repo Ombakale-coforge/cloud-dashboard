@@ -23,7 +23,12 @@ import {
 } from './server/services/alertReviewService.ts';
 import { evaluateAndNotifyAllAccountBudgets } from './server/services/accountBudgetService.ts';
 import { evaluateAndNotifyAzureDailyBursts } from './server/services/azureDailyBurstService.ts';
-import { startPipelineRunCapture } from './logging/auditLogger.ts';
+import {
+  getJobToggleEnvVar,
+  isScheduledJobEnabled,
+  startPipelineRunCapture,
+  type PipelineRunCapture,
+} from './logging/auditLogger.ts';
 
 function readFlagValue(args: string[], prefix: string): string | undefined {
   const inline = args.find((a) => a.startsWith(`${prefix}=`));
@@ -50,9 +55,7 @@ function parseCliArgs() {
 }
 
 async function main() {
-  const runCapture = startPipelineRunCapture('daily-alert-review-digest', {
-    command: `src/send_alert_review_digest.ts ${process.argv.slice(2).join(' ')}`.trim(),
-  });
+  let runCapture: PipelineRunCapture | null = null;
   let exitCode = 0;
   let dryRun = false;
   let summaryNote: string | undefined;
@@ -60,6 +63,21 @@ async function main() {
   try {
     const opts = parseCliArgs();
     dryRun = opts.dryRun;
+    const enabled = isScheduledJobEnabled('daily-alert-review-digest');
+    const toggleEnv = getJobToggleEnvVar('daily-alert-review-digest');
+
+    if (!enabled && !dryRun) {
+      console.log(`[AlertReviewDigest] Skipped: daily-alert-review-digest is disabled via ${toggleEnv}=false.`);
+      return;
+    }
+    if (!enabled && dryRun) {
+      console.log(`[AlertReviewDigest] Note: ${toggleEnv}=false in .env (running preview because --dry-run was requested).`);
+    }
+
+    runCapture = startPipelineRunCapture('daily-alert-review-digest', {
+      command: `src/send_alert_review_digest.ts ${process.argv.slice(2).join(' ')}`.trim(),
+    });
+
     const mode = getAlertDeliveryMode();
 
     console.log(
@@ -80,19 +98,27 @@ async function main() {
         );
       }
 
-      console.log('[AlertReviewDigest] Running budget threshold evaluator (review mode)...');
-      const budgetRes = await evaluateAndNotifyAllAccountBudgets();
-      console.log(
-        `[AlertReviewDigest] Budgets: evaluated=${budgetRes.evaluatedCount}, breached=${budgetRes.breachedCount}, ` +
-          `triggered=${budgetRes.triggeredCount}, staged=${budgetRes.stagedCount}, failed=${budgetRes.failedCount}`
-      );
+      if (isScheduledJobEnabled('daily-budget-emails')) {
+        console.log('[AlertReviewDigest] Running budget threshold evaluator (review mode)...');
+        const budgetRes = await evaluateAndNotifyAllAccountBudgets();
+        console.log(
+          `[AlertReviewDigest] Budgets: evaluated=${budgetRes.evaluatedCount}, breached=${budgetRes.breachedCount}, ` +
+            `triggered=${budgetRes.triggeredCount}, staged=${budgetRes.stagedCount}, failed=${budgetRes.failedCount}`
+        );
+      } else {
+        console.log('[AlertReviewDigest] Skipping budget evaluator (disabled via ENABLE_BUDGET_THRESHOLD_EMAILS=false).');
+      }
 
-      console.log('[AlertReviewDigest] Running Azure daily burst evaluator (review mode)...');
-      const burstRes = await evaluateAndNotifyAzureDailyBursts();
-      console.log(
-        `[AlertReviewDigest] Bursts: evaluated=${burstRes.subscriptionsEvaluated}, detected=${burstRes.burstsDetected}, ` +
-          `staged=${burstRes.stagedCount}, skippedAlreadySent=${burstRes.skippedAlreadySent}, failed=${burstRes.failedCount}`
-      );
+      if (isScheduledJobEnabled('azure-daily-cost-burst-alerts')) {
+        console.log('[AlertReviewDigest] Running Azure daily burst evaluator (review mode)...');
+        const burstRes = await evaluateAndNotifyAzureDailyBursts();
+        console.log(
+          `[AlertReviewDigest] Bursts: evaluated=${burstRes.subscriptionsEvaluated}, detected=${burstRes.burstsDetected}, ` +
+            `staged=${burstRes.stagedCount}, skippedAlreadySent=${burstRes.skippedAlreadySent}, failed=${burstRes.failedCount}`
+        );
+      } else {
+        console.log('[AlertReviewDigest] Skipping Azure burst evaluator (disabled via ENABLE_AZURE_BURST_ALERTS=false).');
+      }
     }
 
     const result = await compileAndSendAlertReviewDigest({
@@ -125,7 +151,7 @@ async function main() {
     console.error('[AlertReviewDigest] Fatal error:', err?.message || err);
     exitCode = 1;
   } finally {
-    runCapture.finish({ exitCode, dryRun, summaryNote });
+    runCapture?.finish({ exitCode, dryRun, summaryNote });
     if (typeof prisma?.$disconnect === 'function') {
       await prisma.$disconnect().catch(() => {});
     }
