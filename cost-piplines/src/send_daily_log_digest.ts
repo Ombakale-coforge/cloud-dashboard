@@ -21,6 +21,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   getAuditDir,
+  getJobToggleEnvVar,
+  isScheduledJobEnabled,
   pruneOldAuditFiles,
   readAuditWindow,
   type EmailAuditRecord,
@@ -68,6 +70,7 @@ export interface DailyLogDigestResult {
     expectedJobsCount: number;
     passedJobsCount: number;
     missingJobs: string[];
+    disabledJobs: string[];
     failedRunsCount: number;
     totalWarnings: number;
     appEmailsSent: number;
@@ -154,6 +157,7 @@ export function buildDailyLogDigest(params: {
   windowEnd: Date;
   auditDir: string;
   attachLogs?: boolean;
+  disabledJobs?: string[];
 }): DailyLogDigestResult {
   const { runs, emails, windowStart, windowEnd, auditDir, attachLogs = true } = params;
 
@@ -161,11 +165,17 @@ export function buildDailyLogDigest(params: {
   const appEmails = emails.filter((e) => e.category !== 'ops-log-digest');
   const liveRuns = runs.filter((r) => !r.dryRun);
 
-  const missingJobs = EXPECTED_DAILY_JOBS.filter(
+  const disabledJobs =
+    params.disabledJobs ??
+    EXPECTED_DAILY_JOBS.filter((job) => !isScheduledJobEnabled(job));
+  const disabledSet = new Set(disabledJobs);
+  const activeExpectedJobs = EXPECTED_DAILY_JOBS.filter((job) => !disabledSet.has(job));
+
+  const missingJobs = activeExpectedJobs.filter(
     (job) => !liveRuns.some((r) => r.jobName === job)
   );
   const failedRuns = liveRuns.filter((r) => r.status === 'FAIL');
-  const passedJobsCount = EXPECTED_DAILY_JOBS.filter((job) => {
+  const passedJobsCount = activeExpectedJobs.filter((job) => {
     const jobRuns = liveRuns.filter((r) => r.jobName === job);
     return jobRuns.length > 0 && jobRuns[jobRuns.length - 1].status === 'PASS';
   }).length;
@@ -184,7 +194,8 @@ export function buildDailyLogDigest(params: {
   }
 
   const dateLabel = windowEnd.toISOString().slice(0, 10);
-  const subject = `[FinOps Daily Log — ${healthStatus}] ${dateLabel} | ${passedJobsCount}/${EXPECTED_DAILY_JOBS.length} Pipelines OK | ${appEmailsSent} Emails Sent`;
+  const disabledSuffix = disabledJobs.length > 0 ? ` (${disabledJobs.length} disabled)` : '';
+  const subject = `[FinOps Daily Log — ${healthStatus}] ${dateLabel} | ${passedJobsCount}/${activeExpectedJobs.length} Pipelines OK${disabledSuffix} | ${appEmailsSent} Emails Sent`;
 
   // Prepare raw log attachments within combined budget
   const attachments: DigestAttachmentItem[] = [];
@@ -241,6 +252,9 @@ export function buildDailyLogDigest(params: {
     if (status === 'FAIL' || status === 'failed' || status === 'MISSING') {
       return '<span style="display:inline-block;padding:2px 8px;border-radius:4px;background:#fee2e2;color:#991b1b;font-weight:700;font-size:11px;">' + escapeHtml(status) + '</span>';
     }
+    if (status === 'DISABLED') {
+      return '<span style="display:inline-block;padding:2px 8px;border-radius:4px;background:#e2e8f0;color:#475569;font-weight:700;font-size:11px;">DISABLED</span>';
+    }
     return '<span style="display:inline-block;padding:2px 8px;border-radius:4px;background:#fef3c7;color:#92400e;font-weight:700;font-size:11px;">' + escapeHtml(status) + '</span>';
   };
 
@@ -256,6 +270,23 @@ export function buildDailyLogDigest(params: {
         <td style="padding:10px;color:#991b1b;font-size:12px;" colspan="2">Expected daily cron job did not run in this window. Check PM2 / server logs.</td>
       </tr>`
     )
+    .join('');
+
+  const disabledRowsHtml = disabledJobs
+    .map((job) => {
+      const envVar = getJobToggleEnvVar(job);
+      const reason = envVar
+        ? `Intentionally disabled via ${envVar}=false in .env.`
+        : 'Intentionally disabled.';
+      return `
+      <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0;">
+        <td style="padding:10px;font-weight:700;color:#475569;">${escapeHtml(job)}</td>
+        <td style="padding:10px;">${statusBadge('DISABLED')}</td>
+        <td style="padding:10px;color:#64748b;">—</td>
+        <td style="padding:10px;color:#64748b;">—</td>
+        <td style="padding:10px;color:#64748b;font-size:12px;" colspan="2">${escapeHtml(reason)}</td>
+      </tr>`;
+    })
     .join('');
 
   const runRowsHtml = runs
@@ -381,10 +412,10 @@ export function buildDailyLogDigest(params: {
         <strong>Daily Health Check:</strong>
         ${
           healthStatus === 'ALL HEALTHY'
-            ? `All ${EXPECTED_DAILY_JOBS.length} expected daily pipelines ran and succeeded, and ${appEmailsSent} outbound email(s) were delivered with zero errors or warnings.`
+            ? `All ${activeExpectedJobs.length} enabled daily pipeline(s) ran and succeeded${disabledJobs.length > 0 ? ` (${disabledJobs.length} intentionally disabled)` : ''}, and ${appEmailsSent} outbound email(s) were delivered with zero errors or warnings.`
             : healthStatus === 'WARNINGS'
-            ? `All ${EXPECTED_DAILY_JOBS.length} expected daily pipelines succeeded with ${totalWarnings} warning(s) logged. Review highlights below.`
-            : `${failedRuns.length} failed pipeline run(s), ${missingJobs.length} missing expected pipeline(s), and ${appEmailsFailed} failed email(s) detected.`
+            ? `All ${activeExpectedJobs.length} enabled daily pipeline(s) succeeded with ${totalWarnings} warning(s) logged${disabledJobs.length > 0 ? ` (${disabledJobs.length} intentionally disabled)` : ''}. Review highlights below.`
+            : `${failedRuns.length} failed pipeline run(s), ${missingJobs.length} missing enabled pipeline(s), and ${appEmailsFailed} failed email(s) detected.`
         }
       </div>
 
@@ -393,7 +424,7 @@ export function buildDailyLogDigest(params: {
         <tr>
           <td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;">
             <div style="font-size:11px;color:#64748b;text-transform:uppercase;font-weight:700;">Pipelines OK</div>
-            <div style="font-size:22px;font-weight:800;color:#0f172a;margin-top:4px;">${passedJobsCount} / ${EXPECTED_DAILY_JOBS.length}</div>
+            <div style="font-size:22px;font-weight:800;color:#0f172a;margin-top:4px;">${passedJobsCount} / ${activeExpectedJobs.length}${disabledJobs.length > 0 ? ` <span style="font-size:12px;color:#64748b;font-weight:500;">(${disabledJobs.length} off)</span>` : ''}</div>
           </td>
           <td width="25%" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;">
             <div style="font-size:11px;color:#64748b;text-transform:uppercase;font-weight:700;">Failed / Missing</div>
@@ -412,7 +443,7 @@ export function buildDailyLogDigest(params: {
 
       <!-- Section 1: Daily Pipeline Runs -->
       <h2 style="margin:0 0 10px;font-size:15px;font-weight:700;color:#0f172a;border-bottom:2px solid #e2e8f0;padding-bottom:6px;">
-        1. Daily Pipeline Runs (${runs.length} recorded${missingJobs.length > 0 ? `, ${missingJobs.length} missing` : ''})
+        1. Daily Pipeline Runs (${runs.length} recorded${missingJobs.length > 0 ? `, ${missingJobs.length} missing` : ''}${disabledJobs.length > 0 ? `, ${disabledJobs.length} disabled` : ''})
       </h2>
       <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:22px;font-size:13px;">
         <thead>
@@ -427,7 +458,8 @@ export function buildDailyLogDigest(params: {
         </thead>
         <tbody>
           ${missingRowsHtml}
-          ${runRowsHtml || (!missingRowsHtml ? '<tr><td colspan="6" style="padding:14px;text-align:center;color:#64748b;">No pipeline runs recorded in this window.</td></tr>' : '')}
+          ${disabledRowsHtml}
+          ${runRowsHtml || (!missingRowsHtml && !disabledRowsHtml ? '<tr><td colspan="6" style="padding:14px;text-align:center;color:#64748b;">No pipeline runs recorded in this window.</td></tr>' : '')}
         </tbody>
       </table>
 
@@ -481,11 +513,12 @@ export function buildDailyLogDigest(params: {
   const textLines: string[] = [
     subject,
     `Window: ${windowStart.toISOString()} -> ${windowEnd.toISOString()}`,
-    `Pipelines OK: ${passedJobsCount}/${EXPECTED_DAILY_JOBS.length} | Failed: ${failedRuns.length} | Missing: ${missingJobs.length}`,
+    `Pipelines OK: ${passedJobsCount}/${activeExpectedJobs.length} | Failed: ${failedRuns.length} | Missing: ${missingJobs.length} | Disabled: ${disabledJobs.length}`,
     `App Emails: ${appEmailsSent} sent, ${appEmailsFailed} failed (${appEmails.length} total)`,
     '',
     '--- Pipeline Runs ---',
     ...missingJobs.map((j) => `[MISSING] ${j}`),
+    ...disabledJobs.map((j) => `[DISABLED] ${j}`),
     ...runs.map(
       (r) =>
         `[${r.status}] ${r.jobName} (${formatDuration(r.durationMs)}, ${r.errorCount} err, ${r.warnCount} warn, ${r.lineCount} lines)`
@@ -505,9 +538,10 @@ export function buildDailyLogDigest(params: {
     text: textLines.join('\n'),
     attachments,
     summary: {
-      expectedJobsCount: EXPECTED_DAILY_JOBS.length,
+      expectedJobsCount: activeExpectedJobs.length,
       passedJobsCount,
       missingJobs,
+      disabledJobs,
       failedRunsCount: failedRuns.length,
       totalWarnings,
       appEmailsSent,
@@ -621,7 +655,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `[DailyLogDigest] Status=${digest.healthStatus} | Pipelines=${digest.summary.passedJobsCount}/${digest.summary.expectedJobsCount} (missing=${digest.summary.missingJobs.length}, failed=${digest.summary.failedRunsCount}) | ` +
+      `[DailyLogDigest] Status=${digest.healthStatus} | Pipelines=${digest.summary.passedJobsCount}/${digest.summary.expectedJobsCount} (missing=${digest.summary.missingJobs.length}, disabled=${digest.summary.disabledJobs.length}, failed=${digest.summary.failedRunsCount}) | ` +
         `AppEmails=${digest.summary.appEmailsSent}/${digest.summary.appEmailsTotal} (failed=${digest.summary.appEmailsFailed}) | ` +
         `Attachments=${digest.attachments.length} | Transport=${delivery.transport} | Sent=${delivery.sent}`
     );

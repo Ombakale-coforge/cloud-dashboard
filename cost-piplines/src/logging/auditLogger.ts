@@ -92,6 +92,30 @@ export function isAuditDisabled(): boolean {
   return val === '1' || val === 'true';
 }
 
+export const JOB_ENABLE_ENV_VARS: Record<string, string> = {
+  'daily-cost-report-email': 'ENABLE_MANAGER_REPORT_EMAIL',
+  'daily-budget-emails': 'ENABLE_BUDGET_THRESHOLD_EMAILS',
+  'azure-daily-cost-burst-alerts': 'ENABLE_AZURE_BURST_ALERTS',
+  'daily-alert-review-digest': 'ENABLE_ALERT_REVIEW_DIGEST',
+};
+
+const FALSE_ENV_VALUES = new Set(['false', '0', 'no', 'off']);
+
+export function getJobToggleEnvVar(jobName: string): string | undefined {
+  return JOB_ENABLE_ENV_VARS[jobName];
+}
+
+export function isScheduledJobEnabled(
+  jobName: string,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const envVar = JOB_ENABLE_ENV_VARS[jobName];
+  if (!envVar) return true;
+  const raw = env[envVar];
+  if (raw === undefined || raw === null) return true;
+  return !FALSE_ENV_VALUES.has(String(raw).trim().toLowerCase());
+}
+
 export function stripAnsi(str: string): string {
   return str.replace(/\x1B\[[0-9;]*[A-Za-z]/g, '');
 }

@@ -152,7 +152,9 @@ Invoke-Native "pm2" @("startOrReload", "ecosystem.config.cjs", "--only", "cost-d
 $CronJobs = @(
   "daily-data-refresh",
   "daily-cost-report-email",
+  "daily-budget-emails",
   "azure-daily-cost-burst-alerts",
+  "daily-alert-review-digest",
   "daily-ops-log-digest"
 )
 

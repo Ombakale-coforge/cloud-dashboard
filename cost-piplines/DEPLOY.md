@@ -15,12 +15,12 @@ Select-String -Path .env -Pattern '^(LOG_DIGEST_EMAIL_TO|LOG_RETENTION_DAYS|AZUR
 # 2. Check & disable any legacy Task Scheduler job running refresh-data.ps1
 Get-ScheduledTask | Where-Object { $_.TaskName -match 'cost|refresh|finops|dashboard|azure' } | Format-Table TaskName, State
 
-# 3. Clean PM2 reset + full install, migrate, build, offline checks, and register all 4 crons
+# 3. Clean PM2 reset + full install, migrate, build, offline checks, and register all 6 crons
 .\deploy.ps1 -CleanPm2 -InitCrons
 ```
 
 > [!WARNING]
-> `-CleanPm2` deletes all PM2 processes and re-registers every cron. Because `pm2 start` executes each newly registered cron once immediately, running `-CleanPm2 -InitCrons` mid-day will trigger `daily-cost-report-email`, `azure-daily-cost-burst-alerts`, `daily-data-refresh`, and `daily-ops-log-digest` right away. Omit `-CleanPm2` if you want to preserve already-registered crons.
+> `-CleanPm2` deletes all PM2 processes and re-registers every cron. Because `pm2 start` executes each newly registered cron once immediately, running `-CleanPm2 -InitCrons` mid-day will trigger `daily-data-refresh`, `daily-cost-report-email`, `daily-budget-emails`, `azure-daily-cost-burst-alerts`, `daily-alert-review-digest`, and `daily-ops-log-digest` right away. Omit `-CleanPm2` if you want to preserve already-registered crons, or set any `ENABLE_*=false` in `.env` beforehand to skip email sends.
 
 ## 2. Windows Server — Routine Update Deploy
 
@@ -43,7 +43,8 @@ cd /path/to/cloud-dashboard && git pull origin main && cd cost-piplines
 
 ## 4. Post-Deploy Verification Checklist
 
-1. **Web & API**: `pm2 list` (all 5 apps listed, `cost-dashboard` online) and `Invoke-RestMethod http://127.0.0.1:3001/api/health`.
+1. **Web & API**: `pm2 list` (all 7 apps listed, `cost-dashboard` online) and `Invoke-RestMethod http://127.0.0.1:3001/api/health`.
+2. **Individual Email Toggles**: Each scheduled email job can be paused or resumed independently in `.env` without rebuilding or restarting PM2 (`ENABLE_MANAGER_REPORT_EMAIL`, `ENABLE_BUDGET_THRESHOLD_EMAILS`, `ENABLE_AZURE_BURST_ALERTS`, `ENABLE_ALERT_REVIEW_DIGEST`; all default to `true` when unset). Disabled jobs are reported as `DISABLED` (not `MISSING`) in `daily-ops-log-digest`.
 2. **Session Cookies & My Accounts**: Existing users must **sign out and sign back in once** to receive the `cd_session` httpOnly cookie; verify `/newrequest` → **My Accounts & Budgets** loads owned Azure/AWS accounts.
 3. **MS Graph Permissions**: Check `pm2 logs cost-dashboard --lines 40 --nostream` for `[AzureOwnership] MS Graph getByIds HTTP 403` (requires `Directory.Read.All` application permission with admin consent; otherwise ownership falls back to subscription/RG tags).
 4. **Azure USD Display**: Confirm Azure UI pages show USD matching `AZURE_USD_TO_INR_RATE`.

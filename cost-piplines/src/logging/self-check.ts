@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  isScheduledJobEnabled,
+  JOB_ENABLE_ENV_VARS,
   pruneOldAuditFiles,
   readAuditWindow,
   recordEmailAudit,
@@ -20,6 +22,11 @@ import {
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'finops-audit-test-'));
   const prevAuditDir = process.env.AUDIT_LOG_DIR;
+  const prevToggleEnv: Record<string, string | undefined> = {};
+  for (const envKey of Object.values(JOB_ENABLE_ENV_VARS)) {
+    prevToggleEnv[envKey] = process.env[envKey];
+    delete process.env[envKey];
+  }
   process.env.AUDIT_LOG_DIR = tmpDir;
 
   try {
@@ -245,12 +252,67 @@ async function main() {
     assert.strictEqual(fs.existsSync(oldFile), false, 'Expired file should be deleted');
     assert.strictEqual(fs.existsSync(recentFile), true, 'Recent file should be kept');
 
+    // 5. Test isScheduledJobEnabled() + toggle-aware buildDailyLogDigest()
+    assert.strictEqual(isScheduledJobEnabled('daily-cost-report-email', {}), true);
+    assert.strictEqual(isScheduledJobEnabled('daily-data-refresh', {}), true);
+    for (const val of ['true', '1', 'yes', 'on', '  TRUE  ']) {
+      assert.strictEqual(
+        isScheduledJobEnabled('daily-budget-emails', { ENABLE_BUDGET_THRESHOLD_EMAILS: val }),
+        true,
+        `Expected "${val}" to keep job enabled`
+      );
+    }
+    for (const val of ['false', '0', 'no', 'off', '  False ']) {
+      assert.strictEqual(
+        isScheduledJobEnabled('daily-budget-emails', { ENABLE_BUDGET_THRESHOLD_EMAILS: val }),
+        false,
+        `Expected "${val}" to disable job`
+      );
+    }
+
+    process.env.ENABLE_BUDGET_THRESHOLD_EMAILS = 'false';
+    const runsWithoutDisabled = healthyRuns.filter((r) => r.jobName !== 'daily-budget-emails');
+    const disabledOnlyDigest = buildDailyLogDigest({
+      runs: runsWithoutDisabled,
+      emails: windowData.emails,
+      windowStart: baseWindowStart,
+      windowEnd: baseWindowEnd,
+      auditDir: tmpDir,
+      attachLogs: false,
+    });
+    assert.strictEqual(disabledOnlyDigest.healthStatus, 'ALL HEALTHY');
+    assert.deepStrictEqual(disabledOnlyDigest.summary.missingJobs, []);
+    assert.deepStrictEqual(disabledOnlyDigest.summary.disabledJobs, ['daily-budget-emails']);
+    assert.strictEqual(disabledOnlyDigest.summary.expectedJobsCount, EXPECTED_DAILY_JOBS.length - 1);
+    assert.strictEqual(disabledOnlyDigest.summary.passedJobsCount, EXPECTED_DAILY_JOBS.length - 1);
+    assert.ok(disabledOnlyDigest.html.includes('DISABLED'));
+    assert.ok(disabledOnlyDigest.html.includes('ENABLE_BUDGET_THRESHOLD_EMAILS=false'));
+
+    const disabledPlusMissingDigest = buildDailyLogDigest({
+      runs: runsWithoutDisabled.filter((r) => r.jobName !== 'daily-cost-report-email'),
+      emails: windowData.emails,
+      windowStart: baseWindowStart,
+      windowEnd: baseWindowEnd,
+      auditDir: tmpDir,
+      attachLogs: false,
+    });
+    assert.strictEqual(disabledPlusMissingDigest.healthStatus, 'ACTION REQUIRED');
+    assert.deepStrictEqual(disabledPlusMissingDigest.summary.missingJobs, ['daily-cost-report-email']);
+    assert.deepStrictEqual(disabledPlusMissingDigest.summary.disabledJobs, ['daily-budget-emails']);
+
     console.log('✓ All logging & email audit self-check assertions passed.');
   } finally {
     if (prevAuditDir === undefined) {
       delete process.env.AUDIT_LOG_DIR;
     } else {
       process.env.AUDIT_LOG_DIR = prevAuditDir;
+    }
+    for (const [envKey, val] of Object.entries(prevToggleEnv)) {
+      if (val === undefined) {
+        delete process.env[envKey];
+      } else {
+        process.env[envKey] = val;
+      }
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

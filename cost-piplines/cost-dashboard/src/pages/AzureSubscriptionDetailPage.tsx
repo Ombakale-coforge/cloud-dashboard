@@ -44,6 +44,7 @@ import {
   Cell,
 } from "recharts";
 import { azureInrToUsd, formatAzureUsd, formatUsd, formatUsdCompact } from "@/lib/azureCurrency";
+import { useAuth } from "@/lib/auth";
 
 interface AzureAccountDetailResponse {
   account: {
@@ -57,6 +58,12 @@ interface AzureAccountDetailResponse {
     };
   };
   selectedMonth: string;
+  dataAvailability?: {
+    hasDbData: boolean;
+    hasSelectedMonthData: boolean;
+    reason: "ok" | "no_data_for_selected_month" | "not_in_db";
+    message: string | null;
+  };
   financials: {
     currentMonth: string;
     currentSpend: number;
@@ -171,6 +178,7 @@ function getCategory(serviceName: string): string {
 
 export function AzureSubscriptionDetailPage() {
   const { subscriptionId } = useParams<{ subscriptionId: string }>();
+  const { isAdmin } = useAuth();
   const [searchParams] = useSearchParams();
   const monthParam = searchParams.get("month") || "";
   const nameParam = searchParams.get("name") || "";
@@ -245,6 +253,8 @@ export function AzureSubscriptionDetailPage() {
     topCostDriver: "Cloud Infrastructure",
   };
   const liveAzure = data?.liveAzure;
+  const dataAvailability = data?.dataAvailability;
+  const isMissingDbData = Boolean(dataAvailability && !dataAvailability.hasDbData);
 
   const isPositiveMoM = (financials.momChangePercent || 0) > 0;
   const isNegativeMoM = (financials.momChangePercent || 0) < 0;
@@ -483,17 +493,41 @@ export function AzureSubscriptionDetailPage() {
             </div>
 
             {/* Live Azure Cost Status Pill */}
-            <div className="flex items-center gap-2 bg-muted/40 px-3 py-1.5 rounded-lg border border-muted/50 text-xs self-start">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
-              <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                Live Azure FOCUS Synced
-              </span>
-            </div>
+            {isAdmin && isMissingDbData ? (
+              <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-950/40 px-3 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-xs self-start">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span className="font-semibold text-amber-700 dark:text-amber-300">
+                  No DB Cost Data
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 bg-muted/40 px-3 py-1.5 rounded-lg border border-muted/50 text-xs self-start">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+                <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                  Live Azure FOCUS Synced
+                </span>
+              </div>
+            )}
           </div>
         </Card>
+
+        {isAdmin && isMissingDbData && (
+          <div className="flex items-center gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              {dataAvailability?.message || "No cost data for this subscription exists in the database."}
+            </span>
+          </div>
+        )}
+
+        {isAdmin && dataAvailability?.reason === "no_data_for_selected_month" && dataAvailability.message && (
+          <div className="rounded-xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 px-4 py-2.5 text-xs text-sky-800 dark:text-sky-200">
+            {dataAvailability.message}
+          </div>
+        )}
 
         {/* 4 Financial KPI Cards */}
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-4">
@@ -523,7 +557,7 @@ export function AzureSubscriptionDetailPage() {
                   PREVIOUS PERIOD SPEND
                 </p>
                 <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  {financials.previousSpend ? fmt(financials.previousSpend) : "—"}
+                  {isMissingDbData ? fmt(0) : (financials.previousSpend ? fmt(financials.previousSpend) : "—")}
                 </h3>
                 <div className="flex items-center gap-1.5 text-xs pt-0.5">
                   {financials.previousSpend > 0 ? (
@@ -559,12 +593,12 @@ export function AzureSubscriptionDetailPage() {
                   6-MONTH AVERAGE SPEND
                 </p>
                 <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  {fmt(variance?.mean || financials.currentSpend)}
+                  {fmt(variance?.mean ?? financials.currentSpend)}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 pt-0.5">
                   Volatility:{" "}
                   <span className="font-semibold text-foreground">
-                    {variance?.volatilityCategory || "Stable"}
+                    {variance?.volatilityCategory || (isMissingDbData ? "None" : "Stable")}
                   </span>
                 </p>
               </div>
@@ -985,7 +1019,9 @@ export function AzureSubscriptionDetailPage() {
                 </Table>
               ) : (
                 <p className="text-xs text-slate-400 py-8 text-center">
-                  No services found matching your filter criteria.
+                  {(liveAzure?.services || []).length === 0
+                    ? "No services recorded for this subscription."
+                    : "No services found matching your filter criteria."}
                 </p>
               )}
             </CardContent>
@@ -1072,7 +1108,7 @@ export function AzureSubscriptionDetailPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {liveAzure.resourceGroups.slice(0, 10).map((rg, idx) => (
+                  {liveAzure.resourceGroups.map((rg, idx) => (
                     <TableRow key={idx} className="hover:bg-muted/30">
                       <TableCell className="py-2.5 px-4 font-mono font-medium text-xs text-foreground">
                         {rg.resourceGroup}

@@ -752,10 +752,55 @@ async function fetchAzureOwnershipSnapshot(): Promise<AzureOwnershipSnapshot> {
   const uniquePrincipalIds = Array.from(new Set(rbacRows.map((r) => clean(r.principalId)).filter(Boolean)));
   const resolvedPrincipals = await resolvePrincipalsViaGraph(credential, uniquePrincipalIds);
 
+  const normalizedArmSubs = normalizeArmSubs(subs);
+  if (normalizedArmSubs.length > 0) {
+    armSubsCache = { expiresAt: Date.now() + CACHE_TTL_MS, subs: normalizedArmSubs };
+  }
+
   return {
     byEmail: buildAzureOwnershipIndex(subs, rgs, rbacRows, resolvedPrincipals),
     bySub: buildAzureSubscriptionOwnerDirectory(subs, rgs, rbacRows, resolvedPrincipals),
   };
+}
+
+export interface ArmSubscriptionSummary {
+  subscriptionId: string;
+  name: string;
+  state: string;
+}
+
+function normalizeArmSubs(subs: RawSubRow[]): ArmSubscriptionSummary[] {
+  const seen = new Set<string>();
+  const out: ArmSubscriptionSummary[] = [];
+  for (const s of subs) {
+    const id = normalizeSubscriptionId(s.subscriptionId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      subscriptionId: id,
+      name: clean(s.name) || id,
+      state: clean(s.state) || 'Enabled',
+    });
+  }
+  return out;
+}
+
+async function fetchArmSubscriptionsOnly(): Promise<ArmSubscriptionSummary[]> {
+  const tenantId = clean(process.env.AZURE_TENANT_ID);
+  const clientId = clean(process.env.AZURE_CLIENT_ID);
+  const clientSecret = clean(process.env.AZURE_CLIENT_SECRET);
+  if (!tenantId || !clientId || !clientSecret) {
+    return [];
+  }
+  const credential = new ClientSecretCredential(tenantId, clientId, clientSecret);
+  const rgClient = new ResourceGraphClient(credential);
+  const subs = await queryAllPages<RawSubRow>(
+    rgClient,
+    `ResourceContainers
+     | where type =~ 'microsoft.resources/subscriptions'
+     | project subscriptionId, name, state = tostring(properties.state)`
+  );
+  return normalizeArmSubs(subs);
 }
 
 // ponytail: single-process in-memory 30m cache; if scaled across multiple server instances,
@@ -766,12 +811,59 @@ let azureCache: {
   inflight?: Promise<AzureOwnershipSnapshot>;
 } = { expiresAt: 0 };
 
+let armSubsCache: {
+  expiresAt: number;
+  subs?: ArmSubscriptionSummary[];
+  inflight?: Promise<ArmSubscriptionSummary[]>;
+} = { expiresAt: 0 };
+
 export function clearAzureOwnershipCache(): void {
   azureCache = { expiresAt: 0 };
+  armSubsCache = { expiresAt: 0 };
 }
 
 export function warmAzureOwnershipCache(): void {
   getAzureOwnershipSnapshot(false).catch(() => {});
+}
+
+export async function getAzureArmSubscriptions(
+  options?: { forceRefresh?: boolean; timeoutMs?: number }
+): Promise<ArmSubscriptionSummary[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const now = Date.now();
+  if (!forceRefresh && armSubsCache.subs && armSubsCache.expiresAt > now) {
+    return armSubsCache.subs;
+  }
+
+  const startRefresh = (): Promise<ArmSubscriptionSummary[]> => {
+    if (armSubsCache.inflight) return armSubsCache.inflight;
+    const inflight = fetchArmSubscriptionsOnly()
+      .then((subs) => {
+        armSubsCache = { expiresAt: Date.now() + CACHE_TTL_MS, subs };
+        return subs;
+      })
+      .catch((err) => {
+        console.warn('[AzureOwnership] ARM subscriptions lookup failed:', err?.message || err);
+        const fallback = armSubsCache.subs || [];
+        armSubsCache = armSubsCache.subs
+          ? { expiresAt: Date.now() + 60_000, subs: armSubsCache.subs }
+          : { expiresAt: 0 };
+        return fallback;
+      });
+    armSubsCache = { expiresAt: armSubsCache.expiresAt, subs: armSubsCache.subs, inflight };
+    return inflight;
+  };
+
+  if (!forceRefresh && armSubsCache.subs && armSubsCache.subs.length > 0) {
+    startRefresh().catch(() => {});
+    return armSubsCache.subs;
+  }
+
+  const timeoutPromise = new Promise<ArmSubscriptionSummary[]>((resolve) =>
+    setTimeout(() => resolve(armSubsCache.subs || []), timeoutMs)
+  );
+  return Promise.race([startRefresh(), timeoutPromise]);
 }
 
 async function getAzureOwnershipSnapshot(forceRefresh = false): Promise<AzureOwnershipSnapshot> {

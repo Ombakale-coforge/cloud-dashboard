@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import azureRoutes, {
+  buildAzureSubscriptionUsageWhere,
   computeSubscriptionLevelTotalBudget,
   isActiveBudget,
   normalizeMonthlyBudgetLimit,
@@ -136,6 +137,28 @@ function runUnitTests() {
   );
   assert.equal(rolled.length, 1);
   assert.equal(rolled[0].monthlyLimit, 5000);
+
+  const subWhere = buildAzureSubscriptionUsageWhere(
+    'cc189529-847d-4bdc-9e2f-16475f5e0228',
+    'DP - Copasys - US'
+  );
+  assert.equal('OR' in subWhere, false, 'buildAzureSubscriptionUsageWhere must not expose a top-level OR key');
+  assert.equal(subWhere.AND.length, 2);
+  assert.deepEqual(subWhere.AND[0].OR, [
+    { subscriptionId: 'cc189529-847d-4bdc-9e2f-16475f5e0228' },
+    { subscriptionId: '/subscriptions/cc189529-847d-4bdc-9e2f-16475f5e0228' },
+    { subscriptionName: 'DP - Copasys - US' },
+  ]);
+  assert.deepEqual(subWhere.AND[1].OR, [
+    { ingestionRunId: null },
+    { ingestionRun: { status: 'success' } },
+  ]);
+
+  const synthWhere = buildAzureSubscriptionUsageWhere('sub-1', 'Custom Sub');
+  assert.deepEqual(synthWhere.AND[0].OR, [
+    { subscriptionId: 'sub-1' },
+    { subscriptionName: 'Custom Sub' },
+  ]);
 
   console.log('✓ Unit tests for scope-aware Azure budgets passed.');
 }
@@ -281,14 +304,18 @@ async function runDbAndRouteTests() {
       );
     }
 
-    // 4. Scope-aware accuracy assertions on latest month
+    // 4. Scope-aware accuracy assertions on latest month & November full-month baseline
     const latestBudgets = boLatest.body as Array<Record<string, any>>;
     const subScoped = latestBudgets.filter((b) => b['Scope Type'] === 'SUBSCRIPTION');
     const rgScoped = latestBudgets.filter((b) => b['Scope Type'] === 'RESOURCE_GROUP');
     assert.ok(subScoped.length >= 14, `Expected >= 14 subscription budgets, got ${subScoped.length}`);
     assert.ok(rgScoped.length >= 30, `Expected >= 30 RG budgets, got ${rgScoped.length}`);
 
-    const msiNexus = latestBudgets.find(
+    const boNov = await getJson(baseUrl, '/api/azure/dataset/budgets_overview?month=2026-11');
+    assert.equal(boNov.status, 200);
+    const novBudgets = boNov.body as Array<Record<string, any>>;
+
+    const msiNexus = novBudgets.find(
       (b) => b['Linked Account'] === 'MSI' && b['Budget Name'] === 'NexusIQBudget'
     );
     assert.ok(msiNexus, 'Expected MSI NexusIQBudget row');
@@ -296,7 +323,7 @@ async function runDbAndRouteTests() {
     assert.ok(msiNexus['Actual Spend'] > 150000 && msiNexus['Actual Spend'] < 250000, `MSI NexusIQBudget should use RG spend (~184k), got ${msiNexus['Actual Spend']}`);
     assert.equal(msiNexus['Status'], 'On Track');
 
-    const dataPocDl = latestBudgets.find(
+    const dataPocDl = novBudgets.find(
       (b) => b['Linked Account'] === 'Data POC (10137-2)' && b['Budget Name'] === 'rg-datalake-datacoe-budget'
     );
     assert.ok(dataPocDl, 'Expected Data POC rg-datalake-datacoe-budget row');
@@ -304,7 +331,7 @@ async function runDbAndRouteTests() {
     assert.ok(dataPocDl['Actual Spend'] > 200000 && dataPocDl['Actual Spend'] < 500000, `Data POC rg-datalake spend mismatch: ${dataPocDl['Actual Spend']}`);
     assert.equal(dataPocDl['Status'], 'On Track');
 
-    const dataPocAksDev = latestBudgets.find(
+    const dataPocAksDev = novBudgets.find(
       (b) =>
         b['Linked Account'] === 'Data POC (10137-2)' &&
         b['Budget Name'] === 'MC_rg-datalake_datacoe_aks_dev_eastus2_datacoe_budget'
@@ -333,7 +360,7 @@ async function runDbAndRouteTests() {
       'Historical month should pull from azure_report_by_resource_group rather than repeating latest Azure currentSpend'
     );
 
-    // 6. Linked accounts & subscription detail
+    // 6. Linked accounts & subscription detail (DB + ARM integrated)
     const la = await getJson(baseUrl, `/api/azure/linked-accounts?month=${latestMonth}`);
     assert.equal(la.status, 200);
     const laAccounts = la.body.accounts as Array<any>;
@@ -343,14 +370,54 @@ async function runDbAndRouteTests() {
       .map((a) => String(a.linkedAccountId))
       .filter((id) => id.startsWith('/subscriptions/'));
     assert.equal(subPathIds.length, new Set(subPathIds.map((id) => id.toLowerCase())).size, 'Duplicate /subscriptions/ IDs in linked-accounts');
-
-    const msFabric = await getJson(
-      baseUrl,
-      `/api/azure/linked-accounts/${encodeURIComponent('/subscriptions/f4a93de3-431e-41c7-a854-adf5ba7e9f9d')}?month=${latestMonth}`
+    assert.equal(
+      (la.body.billedAccountsCount ?? 0) + (la.body.armOnlyAccountsCount ?? 0),
+      la.body.totalLinkedAccounts,
+      'billedAccountsCount + armOnlyAccountsCount must equal totalLinkedAccounts'
     );
-    assert.equal(msFabric.status, 200);
-    const svcs = (msFabric.body.liveAzure?.services || []) as Array<any>;
+
+    const copasysUsDir = laAccounts.find(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/cc189529-847d-4bdc-9e2f-16475f5e0228'
+    );
+    assert.ok(copasysUsDir, 'Expected ARM-only DP - Copasys - US in integrated Admin directory');
+    assert.equal(copasysUsDir.accountName, 'DP - Copasys - US');
+    assert.equal(copasysUsDir.hasBillingData, false);
+    assert.equal(copasysUsDir.currentSpend, 0);
+
+    const smartpropDir = laAccounts.find(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/1a409754-acf8-4208-a203-611f351c4445'
+    );
+    assert.ok(smartpropDir, 'Expected cross-tenant DB-only COPASYS -SMARTPROP in Admin directory');
+    assert.equal(smartpropDir.hasBillingData, true);
+
+    const renamedMatches = laAccounts.filter(
+      (a) => a.linkedAccountId.toLowerCase() === '/subscriptions/6bfa6cfc-4d26-4cff-b77c-33f0ac6c3d7f'
+    );
+    assert.equal(renamedMatches.length, 1, 'Renamed subscription 6bfa6cfc-... must appear exactly once');
+    assert.equal(renamedMatches[0].armDisplayName, 'OBONDASHBOARD-PRD-Subscription');
+
+    const activeSubAcc =
+      laAccounts.find(
+        (a) =>
+          a.linkedAccountId.toLowerCase() === '/subscriptions/f4a93de3-431e-41c7-a854-adf5ba7e9f9d' &&
+          a.currentSpend > 0
+      ) || laAccounts.find((a) => a.currentSpend > 0 && a.linkedAccountId.startsWith('/subscriptions/'));
+    assert.ok(activeSubAcc, 'Expected at least one active subscription with positive spend in latest month');
+    const activeDetail = await getJson(
+      baseUrl,
+      `/api/azure/linked-accounts/${encodeURIComponent(activeSubAcc.linkedAccountId)}?month=${latestMonth}`
+    );
+    assert.equal(activeDetail.status, 200);
+    assert.equal(activeDetail.body.dataAvailability?.hasDbData, true);
+    assert.equal(activeDetail.body.dataAvailability?.reason, 'ok');
+    const svcs = (activeDetail.body.liveAzure?.services || []) as Array<any>;
     assert.ok(svcs.length > 0 && svcs.every((s) => s.previousCost !== undefined && s.momChangePercent !== undefined));
+    const svcSum = svcs.reduce((sum, s) => sum + Number(s.cost || 0), 0);
+    const activeSpend = Number(activeDetail.body.financials?.currentSpend || 0);
+    assert.ok(
+      Math.abs(svcSum - activeSpend) <= Math.max(5, activeSpend * 0.05),
+      `Subscription service costs sum (${svcSum}) should match subscription spend (${activeSpend}), not tenant-wide total`
+    );
 
     const zeroSpendAcc = laAccounts.find((a) => a.currentSpend === 0);
     assert.ok(zeroSpendAcc, 'Expected at least one zero-spend subscription in latest month');
@@ -360,6 +427,39 @@ async function runDbAndRouteTests() {
     );
     assert.equal(zeroDetail.status, 200);
     assert.equal(zeroDetail.body.financials.currentSpend, 0, 'Zero-spend sub must not fall back to historical spend');
+    assert.equal(zeroDetail.body.liveAzure.services.length, 0, 'Zero-spend sub must not leak tenant-wide services');
+    assert.equal(zeroDetail.body.liveAzure.available, false, 'Zero-spend sub must report liveAzure.available=false');
+
+    // ARM-only subscription detail (without ?name=) must resolve ARM name & return all zeros
+    const absentSubDetail = await getJson(
+      baseUrl,
+      `/api/azure/linked-accounts/cc189529-847d-4bdc-9e2f-16475f5e0228?month=${latestMonth}`
+    );
+    assert.equal(absentSubDetail.status, 200);
+    assert.equal(absentSubDetail.body.account.accountName, 'DP - Copasys - US');
+    assert.equal(absentSubDetail.body.account.status, 'ACTIVE');
+    assert.equal(absentSubDetail.body.financials.currentSpend, 0);
+    assert.equal(absentSubDetail.body.financials.previousSpend, 0);
+    assert.equal(absentSubDetail.body.variance?.mean, 0);
+    assert.equal(absentSubDetail.body.variance?.volatilityCategory, 'None');
+    assert.equal(absentSubDetail.body.dataAvailability?.hasDbData, false);
+    assert.equal(absentSubDetail.body.dataAvailability?.reason, 'not_in_db');
+    assert.equal(absentSubDetail.body.liveAzure.services.length, 0);
+    assert.equal(absentSubDetail.body.liveAzure.regions.length, 0);
+    assert.equal(absentSubDetail.body.liveAzure.available, false);
+    assert.equal(absentSubDetail.body.governance.topCostDriver, 'None');
+
+    // Renamed subscription regression check (ARM OBONDASHBOARD-PRD-Subscription <-> FOCUS SCCC-POC-Subscription)
+    const renamedDetail = await getJson(
+      baseUrl,
+      `/api/azure/linked-accounts/6bfa6cfc-4d26-4cff-b77c-33f0ac6c3d7f?name=${encodeURIComponent('OBONDASHBOARD-PRD-Subscription')}`
+    );
+    assert.equal(renamedDetail.status, 200);
+    assert.equal(renamedDetail.body.dataAvailability?.hasDbData, true);
+    assert.ok(
+      (renamedDetail.body.financials?.historicalMonthlySpend || []).length > 0,
+      'Renamed ARM vs FOCUS subscription must still resolve FOCUS historical spend'
+    );
 
     // 7. Inventory Azure mapping & MoM
     const inv = await getJson(baseUrl, `/api/inventory?cloud=azure&month=${latestMonth}`);

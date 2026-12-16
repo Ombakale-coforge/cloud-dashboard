@@ -197,7 +197,7 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
         previousSpend: matchedUsage?.previousSpend ?? 0,
         momChangePercent: matchedUsage?.momChangePercent ?? 0,
         billingCurrency: matchedUsage?.billingCurrency || (owned.cloudProvider === 'azure' ? 'INR' : 'USD'),
-        topCostDriver: matchedUsage?.topCostDriver || (owned.cloudProvider === 'azure' ? 'Azure Services' : 'AWS Services'),
+        topCostDriver: matchedUsage?.topCostDriver || 'None recorded',
         topServices: matchedUsage?.topServices || [],
         manualBudget,
       };

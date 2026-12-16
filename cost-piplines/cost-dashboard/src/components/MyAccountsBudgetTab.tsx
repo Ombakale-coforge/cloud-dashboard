@@ -576,9 +576,13 @@ export function MyAccountsBudgetTab() {
             const b = acc.manualBudget;
             const statusMeta = b ? getStatusBadge(b.status) : null;
             const progressPct = b ? Math.min(100, Math.max(0, b.percentUsed)) : 0;
+            const azParams = new URLSearchParams();
+            if (acc.evaluationMonth) azParams.set("month", acc.evaluationMonth);
+            if (acc.accountName) azParams.set("name", acc.accountName);
+            const azQs = azParams.toString();
             const detailHref =
               acc.cloudProvider === "azure"
-                ? `/azure/subscriptions/${encodeURIComponent(acc.accountId.replace(/^\/?subscriptions\//i, ""))}${acc.evaluationMonth ? `?month=${encodeURIComponent(acc.evaluationMonth)}` : ""}${acc.accountName ? `&name=${encodeURIComponent(acc.accountName)}` : ""}`
+                ? `/azure/subscriptions/${encodeURIComponent(acc.accountId.replace(/^\/?subscriptions\//i, ""))}${azQs ? `?${azQs}` : ""}`
                 : `/linked-accounts/${encodeURIComponent(acc.accountId)}?account=${encodeURIComponent(acc.parentAccountId || "account-1")}${acc.evaluationMonth ? `&month=${encodeURIComponent(acc.evaluationMonth)}` : ""}`;
 
             return (
