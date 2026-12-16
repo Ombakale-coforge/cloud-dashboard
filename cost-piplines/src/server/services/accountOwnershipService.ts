@@ -752,10 +752,55 @@ async function fetchAzureOwnershipSnapshot(): Promise<AzureOwnershipSnapshot> {
   const uniquePrincipalIds = Array.from(new Set(rbacRows.map((r) => clean(r.principalId)).filter(Boolean)));
   const resolvedPrincipals = await resolvePrincipalsViaGraph(credential, uniquePrincipalIds);
 
+  const normalizedArmSubs = normalizeArmSubs(subs);
+  if (normalizedArmSubs.length > 0) {
+    armSubsCache = { expiresAt: Date.now() + CACHE_TTL_MS, subs: normalizedArmSubs };
+  }
+
   return {
     byEmail: buildAzureOwnershipIndex(subs, rgs, rbacRows, resolvedPrincipals),
     bySub: buildAzureSubscriptionOwnerDirectory(subs, rgs, rbacRows, resolvedPrincipals),
   };
+}
+
+export interface ArmSubscriptionSummary {
+  subscriptionId: string;
+  name: string;
+  state: string;
+}
+
+function normalizeArmSubs(subs: RawSubRow[]): ArmSubscriptionSummary[] {
+  const seen = new Set<string>();
+  const out: ArmSubscriptionSummary[] = [];
+  for (const s of subs) {
+    const id = normalizeSubscriptionId(s.subscriptionId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      subscriptionId: id,
+      name: clean(s.name) || id,
+      state: clean(s.state) || 'Enabled',
+    });
+  }
+  return out;
+}
+
+async function fetchArmSubscriptionsOnly(): Promise<ArmSubscriptionSummary[]> {
+  const tenantId = clean(process.env.AZURE_TENANT_ID);
+  const clientId = clean(process.env.AZURE_CLIENT_ID);
+  const clientSecret = clean(process.env.AZURE_CLIENT_SECRET);
+  if (!tenantId || !clientId || !clientSecret) {
+    return [];
+  }
+  const credential = new ClientSecretCredential(tenantId, clientId, clientSecret);
+  const rgClient = new ResourceGraphClient(credential);
+  const subs = await queryAllPages<RawSubRow>(
+    rgClient,
+    `ResourceContainers
+     | where type =~ 'microsoft.resources/subscriptions'
+     | project subscriptionId, name, state = tostring(properties.state)`
+  );
+  return normalizeArmSubs(subs);
 }
 
 // ponytail: single-process in-memory 30m cache; if scaled across multiple server instances,
@@ -766,13 +811,59 @@ let azureCache: {
   inflight?: Promise<AzureOwnershipSnapshot>;
 } = { expiresAt: 0 };
 
+let armSubsCache: {
+  expiresAt: number;
+  subs?: ArmSubscriptionSummary[];
+  inflight?: Promise<ArmSubscriptionSummary[]>;
+} = { expiresAt: 0 };
+
 export function clearAzureOwnershipCache(): void {
   azureCache = { expiresAt: 0 };
+  armSubsCache = { expiresAt: 0 };
 }
 
 export function warmAzureOwnershipCache(): void {
   getAzureOwnershipSnapshot(false).catch(() => {});
-  getSeededDbAccountKeys(false).catch(() => {});
+}
+
+export async function getAzureArmSubscriptions(
+  options?: { forceRefresh?: boolean; timeoutMs?: number }
+): Promise<ArmSubscriptionSummary[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const now = Date.now();
+  if (!forceRefresh && armSubsCache.subs && armSubsCache.expiresAt > now) {
+    return armSubsCache.subs;
+  }
+
+  const startRefresh = (): Promise<ArmSubscriptionSummary[]> => {
+    if (armSubsCache.inflight) return armSubsCache.inflight;
+    const inflight = fetchArmSubscriptionsOnly()
+      .then((subs) => {
+        armSubsCache = { expiresAt: Date.now() + CACHE_TTL_MS, subs };
+        return subs;
+      })
+      .catch((err) => {
+        console.warn('[AzureOwnership] ARM subscriptions lookup failed:', err?.message || err);
+        const fallback = armSubsCache.subs || [];
+        armSubsCache = armSubsCache.subs
+          ? { expiresAt: Date.now() + 60_000, subs: armSubsCache.subs }
+          : { expiresAt: 0 };
+        return fallback;
+      });
+    armSubsCache = { expiresAt: armSubsCache.expiresAt, subs: armSubsCache.subs, inflight };
+    return inflight;
+  };
+
+  if (!forceRefresh && armSubsCache.subs && armSubsCache.subs.length > 0) {
+    startRefresh().catch(() => {});
+    return armSubsCache.subs;
+  }
+
+  const timeoutPromise = new Promise<ArmSubscriptionSummary[]>((resolve) =>
+    setTimeout(() => resolve(armSubsCache.subs || []), timeoutMs)
+  );
+  return Promise.race([startRefresh(), timeoutPromise]);
 }
 
 async function getAzureOwnershipSnapshot(forceRefresh = false): Promise<AzureOwnershipSnapshot> {
@@ -984,201 +1075,21 @@ async function getOwnedAwsAccounts(
     .sort((a, b) => a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' }));
 }
 
-export interface SeededDbAccountKeys {
-  azureIds: Set<string>;
-  azureNames: Set<string>;
-  awsIds: Set<string>;
-  awsNames: Set<string>;
-}
-
-const SEEDED_DB_CACHE_TTL_MS = 5 * 60 * 1000;
-
-// ponytail: single-process 5m cache; if scaled horizontally, move to a shared cache.
-let seededDbCache: {
-  expiresAt: number;
-  keys?: SeededDbAccountKeys;
-  inflight?: Promise<SeededDbAccountKeys | null>;
-} = { expiresAt: 0 };
-
-export function clearSeededDbAccountCache(): void {
-  seededDbCache = { expiresAt: 0 };
-}
-
-export function filterOwnedAccountsByDb(
-  accounts: OwnedCloudAccount[],
-  seededKeys: SeededDbAccountKeys | null
-): { visible: OwnedCloudAccount[]; hiddenCount: number } {
-  if (!seededKeys) {
-    return { visible: accounts, hiddenCount: 0 };
-  }
-  const visible: OwnedCloudAccount[] = [];
-  let hiddenCount = 0;
-  for (const acc of accounts) {
-    const isSeeded =
-      acc.cloudProvider === 'azure'
-        ? seededKeys.azureIds.has(normalizeSubscriptionId(acc.accountId)) ||
-          seededKeys.azureNames.has(normalizeDisplayName(acc.accountName))
-        : seededKeys.awsIds.has(clean(acc.accountId).toLowerCase()) ||
-          seededKeys.awsNames.has(normalizeDisplayName(acc.accountName));
-    if (isSeeded) {
-      visible.push(acc);
-    } else {
-      hiddenCount += 1;
-    }
-  }
-  return { visible, hiddenCount };
-}
-
-async function fetchSeededDbAccountKeys(): Promise<SeededDbAccountKeys | null> {
-  const { getPrismaClient } = await import('../db.ts');
-  const db = getPrismaClient();
-  if (!db) return null;
-
-  const [azUsageSubs, latestAzRun, awsAccounts, awsLinked] = await Promise.all([
-    db.$queryRawUnsafe<Array<{ subscription_id: string | null; subscription_name: string | null }>>(`
-      SELECT DISTINCT subscription_id, subscription_name
-      FROM azure_usage_records
-      WHERE is_duplicate_of_earlier_row = 0
-        AND is_superseded_by_later_row = 0
-        AND (
-          ingestion_run_id IS NULL
-          OR ingestion_run_id IN (SELECT id FROM azure_ingestion_runs WHERE status = 'success')
-        )
-    `),
-    db.azureReportRun.findFirst({ where: { status: 'success' }, orderBy: { id: 'desc' }, select: { id: true } }),
-    db.awsAccount.findMany({ where: { isActive: true }, select: { id: true } }),
-    db.awsLinkedAccount.findMany({ select: { linkedAccountId: true, name: true } }),
-  ]);
-
-  const latestAwsRunIds = (
-    await Promise.all(
-      awsAccounts.map((a) =>
-        db.awsReportRun.findFirst({
-          where: { accountId: a.id, status: 'success' },
-          orderBy: { id: 'desc' },
-          select: { id: true },
-        })
-      )
-    )
-  )
-    .map((r) => r?.id)
-    .filter((id): id is number => typeof id === 'number');
-
-  const [azReportSubs, awsCostSubs] = await Promise.all([
-    latestAzRun
-      ? db.azureReportBySubscription.findMany({
-          where: { reportRunId: latestAzRun.id },
-          select: { subscription: true },
-          distinct: ['subscription'],
-        })
-      : Promise.resolve([]),
-    latestAwsRunIds.length > 0
-      ? db.awsCostByLinkedAccount.findMany({
-          where: { reportRunId: { in: latestAwsRunIds } },
-          select: { linkedAccount: true },
-          distinct: ['linkedAccount'],
-        })
-      : Promise.resolve([]),
-  ]);
-
-  const azureIds = new Set<string>();
-  const azureNames = new Set<string>();
-  for (const row of azUsageSubs) {
-    const bareId = normalizeSubscriptionId(row.subscription_id || '');
-    if (bareId && bareId !== 'unknown') azureIds.add(bareId);
-    const normName = normalizeDisplayName(row.subscription_name);
-    if (normName) azureNames.add(normName);
-  }
-  for (const row of azReportSubs) {
-    const bare = normalizeSubscriptionId(row.subscription);
-    if (/^[0-9a-f-]{36}$/i.test(bare)) azureIds.add(bare);
-    const normName = normalizeDisplayName(row.subscription);
-    if (normName) azureNames.add(normName);
-  }
-
-  const awsIds = new Set<string>();
-  const awsNames = new Set<string>();
-  for (const la of awsLinked) {
-    const id = clean(la.linkedAccountId).toLowerCase();
-    if (id) awsIds.add(id);
-    const normName = normalizeDisplayName(la.name);
-    if (normName) awsNames.add(normName);
-  }
-  for (const row of awsCostSubs) {
-    const raw = clean(row.linkedAccount);
-    if (!raw) continue;
-    if (/^\d{12}$/.test(raw)) awsIds.add(raw.toLowerCase());
-    awsNames.add(normalizeDisplayName(raw));
-  }
-
-  if (azureIds.size === 0 && azureNames.size === 0 && awsIds.size === 0 && awsNames.size === 0) {
-    return null;
-  }
-
-  return { azureIds, azureNames, awsIds, awsNames };
-}
-
-export async function getSeededDbAccountKeys(forceRefresh = false): Promise<SeededDbAccountKeys | null> {
-  const now = Date.now();
-  if (!forceRefresh && seededDbCache.keys && seededDbCache.expiresAt > now) {
-    return seededDbCache.keys;
-  }
-
-  const startRefresh = (): Promise<SeededDbAccountKeys | null> => {
-    if (seededDbCache.inflight) return seededDbCache.inflight;
-    const inflight = fetchSeededDbAccountKeys()
-      .then((keys) => {
-        if (keys) {
-          seededDbCache = { expiresAt: Date.now() + SEEDED_DB_CACHE_TTL_MS, keys };
-          return keys;
-        }
-        // Fail open without caching empty keys
-        seededDbCache = seededDbCache.keys
-          ? { expiresAt: Date.now() + 60_000, keys: seededDbCache.keys }
-          : { expiresAt: 0 };
-        return seededDbCache.keys || null;
-      })
-      .catch((err) => {
-        console.warn('[OwnershipDBFilter] Seeded DB lookup failed (failing open):', err?.message || err);
-        seededDbCache = seededDbCache.keys
-          ? { expiresAt: Date.now() + 60_000, keys: seededDbCache.keys }
-          : { expiresAt: 0 };
-        return seededDbCache.keys || null;
-      });
-    seededDbCache = { expiresAt: seededDbCache.expiresAt, keys: seededDbCache.keys, inflight };
-    return inflight;
-  };
-
-  if (!forceRefresh && seededDbCache.keys) {
-    startRefresh().catch(() => {});
-    return seededDbCache.keys;
-  }
-
-  return startRefresh();
-}
-
-export async function getOwnedCloudAccountsWithStats(
+export async function getOwnedCloudAccounts(
   email: string,
-  options?: { forceRefresh?: boolean; extraEmails?: string[]; onlySeededInDb?: boolean }
-): Promise<{ accounts: OwnedCloudAccount[]; hiddenUnbilledCount: number }> {
+  options?: { forceRefresh?: boolean; extraEmails?: string[] }
+): Promise<OwnedCloudAccount[]> {
   const normalizedEmail = clean(email).toLowerCase();
   const aliasSet = expandCorporateEmailAliases(normalizedEmail, options?.extraEmails);
-  if (aliasSet.size === 0) return { accounts: [], hiddenUnbilledCount: 0 };
+  if (aliasSet.size === 0) return [];
 
   const azureTimeout = new Promise<Map<string, OwnedCloudAccount[]>>((resolve) =>
     setTimeout(() => resolve(new Map()), 15000)
   );
-  const seededTimeout = new Promise<SeededDbAccountKeys | null>((resolve) =>
-    setTimeout(() => resolve(seededDbCache.keys || null), 5000)
-  );
 
-  const shouldFilterDb = options?.onlySeededInDb !== false;
-  const [azureIndex, awsOwned, seededKeys] = await Promise.all([
+  const [azureIndex, awsOwned] = await Promise.all([
     Promise.race([getAzureOwnershipIndex(Boolean(options?.forceRefresh)), azureTimeout]),
     getOwnedAwsAccounts(normalizedEmail, options?.extraEmails),
-    shouldFilterDb
-      ? Promise.race([getSeededDbAccountKeys(Boolean(options?.forceRefresh)), seededTimeout])
-      : Promise.resolve(null),
   ]);
 
   const azureSeen = new Map<string, OwnedCloudAccount>();
@@ -1198,31 +1109,17 @@ export async function getOwnedCloudAccountsWithStats(
   const azureOwned = Array.from(azureSeen.values()).sort((a, b) =>
     a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' })
   );
-  const allOwned = [...awsOwned, ...azureOwned];
-  if (!shouldFilterDb) {
-    return { accounts: allOwned, hiddenUnbilledCount: 0 };
-  }
-  const { visible, hiddenCount } = filterOwnedAccountsByDb(allOwned, seededKeys);
-  return { accounts: visible, hiddenUnbilledCount: hiddenCount };
-}
-
-export async function getOwnedCloudAccounts(
-  email: string,
-  options?: { forceRefresh?: boolean; extraEmails?: string[]; onlySeededInDb?: boolean }
-): Promise<OwnedCloudAccount[]> {
-  const { accounts } = await getOwnedCloudAccountsWithStats(email, options);
-  return accounts;
+  return [...awsOwned, ...azureOwned];
 }
 
 export async function findOwnedAccount(
   email: string,
   provider: 'azure' | 'aws' | 'gcp',
   accountId: string,
-  accountName?: string,
-  options?: { onlySeededInDb?: boolean }
+  accountName?: string
 ): Promise<OwnedCloudAccount | null> {
   if (provider === 'gcp') return null;
-  const owned = await getOwnedCloudAccounts(email, { onlySeededInDb: options?.onlySeededInDb });
+  const owned = await getOwnedCloudAccounts(email);
   const normId = provider === 'azure' ? normalizeSubscriptionId(accountId) : clean(accountId).toLowerCase();
   const normName = clean(accountName).toLowerCase();
 

@@ -22,7 +22,7 @@ import {
 import { requireAuth, requireRole } from '../auth/middleware.ts';
 import {
   findOwnedAccount,
-  getOwnedCloudAccountsWithStats,
+  getOwnedCloudAccounts,
   normalizeSubscriptionId,
   type OwnedCloudAccount,
 } from '../services/accountOwnershipService.ts';
@@ -166,10 +166,7 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
     const forceRefresh = req.query.refresh === 'true';
     const monthParam = req.query.month ? String(req.query.month).trim() : undefined;
 
-    const { accounts: ownedAccounts, hiddenUnbilledCount } = await getOwnedCloudAccountsWithStats(
-      requestedEmail,
-      { forceRefresh }
-    );
+    const ownedAccounts = await getOwnedCloudAccounts(requestedEmail, { forceRefresh });
     const [usageList, rawBudgets] = await Promise.all([
       getCloudAccountsUsage('all', monthParam),
       listRawBudgets('all'),
@@ -200,7 +197,7 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
         previousSpend: matchedUsage?.previousSpend ?? 0,
         momChangePercent: matchedUsage?.momChangePercent ?? 0,
         billingCurrency: matchedUsage?.billingCurrency || (owned.cloudProvider === 'azure' ? 'INR' : 'USD'),
-        topCostDriver: matchedUsage?.topCostDriver || (owned.cloudProvider === 'azure' ? 'Azure Services' : 'AWS Services'),
+        topCostDriver: matchedUsage?.topCostDriver || 'None recorded',
         topServices: matchedUsage?.topServices || [],
         manualBudget,
       };
@@ -209,7 +206,6 @@ router.get('/my-accounts', requireAuth, async (req: Request, res: Response) => {
     return res.json({
       userEmail: requestedEmail,
       totalOwned: accounts.length,
-      hiddenUnbilledCount,
       accounts,
     });
   } catch (err: any) {
@@ -330,8 +326,7 @@ router.delete('/my-accounts/budget/:id', requireAuth, async (req: Request, res: 
         req.user!.email.toLowerCase(),
         existing.cloudProvider,
         existing.accountId,
-        existing.accountName,
-        { onlySeededInDb: false }
+        existing.accountName
       );
       if (!owned) {
         return res.status(403).json({
