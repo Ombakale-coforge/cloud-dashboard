@@ -103,7 +103,9 @@ pm2 startOrReload ecosystem.config.cjs --only cost-dashboard --update-env
 CRON_JOBS=(
   daily-data-refresh
   daily-cost-report-email
+  daily-budget-emails
   azure-daily-cost-burst-alerts
+  daily-alert-review-digest
   daily-ops-log-digest
 )
 REGISTERED_PM2="$(pm2 jlist 2>/dev/null | node -e "const raw = require('fs').readFileSync(0,'utf8').trim(); const list = raw ? JSON.parse(raw) : []; console.log(list.map((p) => p.name).join('\n'));" || true)"

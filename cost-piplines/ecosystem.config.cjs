@@ -45,7 +45,6 @@ module.exports = {
       error_file: 'logs/cron-manager-report-error.log',
       env: {
         NODE_ENV: 'production',
-        ALERT_DELIVERY_MODE: 'review',
       },
     },
     {
