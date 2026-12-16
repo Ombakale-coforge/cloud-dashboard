@@ -983,6 +983,74 @@ async function getOwnedAwsAccounts(
     .sort((a, b) => a.accountName.localeCompare(b.accountName, undefined, { sensitivity: 'base' }));
 }
 
+// Explicit owner assignments: these users are owners of the listed Azure subscriptions
+// (matched by subscription name), in addition to any ownership discovered automatically.
+const MANUAL_AZURE_OWNER_EMAILS = [
+  'ashish.jalnapurkar@coforge.com',
+  'sharad.patangay@coforge.com',
+  'naveen.venkatesh@coforge.com',
+  'ajay.v@coforge.com',
+  'rupa.1.m@coforge.com',
+];
+const MANUAL_AZURE_OWNER_SUBSCRIPTIONS = [
+  { id: '242dd8c8-40ae-4f2f-8993-472ec2e05438', name: 'LoanaccelMSB' },
+  { id: '201eef49-7632-48f3-815a-d6038fc79755', name: 'Digital Platform team-POC' },
+];
+
+function getManualAzureOwnedAccounts(
+  aliasSet: Set<string>,
+  azureIndex: Map<string, OwnedCloudAccount[]>
+): OwnedCloudAccount[] {
+  if (!MANUAL_AZURE_OWNER_EMAILS.some((e) => aliasSet.has(e))) return [];
+
+  // Known subscriptions pool: Resource Graph index + local unbudgeted Azure accounts file
+  const pool = new Map<string, OwnedCloudAccount>();
+  for (const list of azureIndex.values()) {
+    for (const acc of list) if (!pool.has(acc.accountId)) pool.set(acc.accountId, acc);
+  }
+  try {
+    const azurePath = path.resolve(__dirname, '../../../data/unbudgeted_azure_accounts.json');
+    if (fs.existsSync(azurePath)) {
+      const list = JSON.parse(fs.readFileSync(azurePath, 'utf8'));
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const subId = normalizeSubscriptionId(item.accountId || item.subscriptionId || '');
+          if (!subId || pool.has(subId)) continue;
+          pool.set(subId, {
+            cloudProvider: 'azure',
+            accountId: subId,
+            accountName: clean(item.accountName || item.subscriptionName) || subId,
+            parentAccountId: 'azure-root',
+            state: clean(item.status) || 'Enabled',
+            ownershipSources: [],
+            projectCode: null,
+            costCode: null,
+          });
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Azure Ownership] Manual owner lookup could not read local accounts:', err.message);
+  }
+
+  const result: OwnedCloudAccount[] = [];
+  for (const sub of MANUAL_AZURE_OWNER_SUBSCRIPTIONS) {
+    const subId = normalizeSubscriptionId(sub.id);
+    const match = pool.get(subId);
+    result.push({
+      cloudProvider: 'azure',
+      accountId: subId,
+      accountName: match?.accountName || sub.name,
+      parentAccountId: match?.parentAccountId ?? 'azure-root',
+      state: match?.state || 'Enabled',
+      ownershipSources: Array.from(new Set([...(match?.ownershipSources || []), 'Manual Assignment'])),
+      projectCode: match?.projectCode ?? null,
+      costCode: match?.costCode ?? null,
+    });
+  }
+  return result;
+}
+
 export async function getOwnedCloudAccounts(
   email: string,
   options?: { forceRefresh?: boolean; extraEmails?: string[] }
@@ -1010,6 +1078,11 @@ export async function getOwnedCloudAccounts(
   }
   // Supplement/fallback with local Azure owner contacts if Resource Graph was cold or missed a subscription
   for (const acc of getLocalFallbackAzureAccounts(aliasSet)) {
+    if (!azureSeen.has(acc.accountId)) {
+      azureSeen.set(acc.accountId, acc);
+    }
+  }
+  for (const acc of getManualAzureOwnedAccounts(aliasSet, azureIndex)) {
     if (!azureSeen.has(acc.accountId)) {
       azureSeen.set(acc.accountId, acc);
     }
@@ -1067,7 +1140,10 @@ export async function getUserAccountRedirect(
     accounts[0];
 
   let redirectUrl = '/newrequest';
-  if (primaryAccount.cloudProvider === 'aws') {
+  if (accounts.length > 1) {
+    // Owner of multiple accounts: land on the "My Accounts & Budgets" list showing ALL owned accounts
+    redirectUrl = '/newrequest?tab=my-accounts';
+  } else if (primaryAccount.cloudProvider === 'aws') {
     redirectUrl = `/linked-accounts/${encodeURIComponent(primaryAccount.accountId)}?account=${encodeURIComponent(primaryAccount.parentAccountId || 'account-1')}`;
   } else if (primaryAccount.cloudProvider === 'azure') {
     const cleanSubId = (primaryAccount.accountId || '').replace(/^\/?subscriptions\//i, '').trim();

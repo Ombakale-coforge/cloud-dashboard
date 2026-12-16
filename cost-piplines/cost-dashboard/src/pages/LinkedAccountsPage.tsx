@@ -334,27 +334,33 @@ export function LinkedAccountsPage() {
             }
           }
           let budgetAmount: number | null = (acc as any).budgetAmount ?? null;
-          if (budgetAmount == null && hasBudget && Array.isArray(budgetsList)) {
-            const m = matchBudgetToAccount(
-              acc.accountName,
-              0,
-              [{ id: acc.linkedAccountId, name: acc.accountName, currentSpend: acc.currentSpend }]
+          if (budgetAmount == null && isActive && Array.isArray(budgetsList)) {
+            const self = [{ id: acc.linkedAccountId, name: acc.accountName, currentSpend: acc.currentSpend }];
+            const norm = (x: any) => String(x ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+            const lim = (b: any) => Number(b.Limit ?? b["Budget Limit"] ?? 0);
+            const real = budgetsList.filter(
+              (b: any) => !/^org[-_\s]?total/i.test(String(b["Budget Name"] || "").trim())
             );
-            if (m) {
-              budgetAmount = budgetsList
-                .filter((b: any) => {
-                  const bm = matchBudgetToAccount(
-                    b["Budget Name"] || "",
-                    Number(b["Current Used"] ?? b["Current Spend"] ?? 0),
-                    [{ id: acc.linkedAccountId, name: acc.accountName, currentSpend: acc.currentSpend }]
-                  );
-                  return !!bm;
-                })
-                .reduce((s: number, b: any) => s + Number(b.Limit ?? b["Budget Limit"] ?? 0), 0);
-              if (!budgetAmount) budgetAmount = null;
+            // 1) exact match by account ID or identical name
+            let hits = real.filter((b: any) => {
+              const bid = String(b["Account ID"] ?? "").trim();
+              return (bid && bid === String(acc.linkedAccountId).trim()) ||
+                norm(b["Budget Name"]) === norm(acc.accountName);
+            });
+            // 2) otherwise fall back to the single best fuzzy match
+            if (hits.length === 0) {
+              const fuzzy = real.find((b: any) =>
+                !!matchBudgetToAccount(b["Budget Name"] || "", Number(b["Current Used"] ?? b["Current Spend"] ?? 0), self)
+              );
+              hits = fuzzy ? [fuzzy] : [];
             }
-          }
-          return {
+            // An account can have several budgets. If any of them is breached, surface that
+            // (smallest breached) limit so the account shows as over budget; otherwise the largest.
+            const limits = hits.map(lim).filter((n: number) => n > 0);
+            const breached = limits.filter((n: number) => acc.currentSpend > n);
+            const total = limits.length === 0 ? 0 : breached.length > 0 ? Math.min(...breached) : Math.max(...limits);
+            budgetAmount = total > 0 ? total : null;
+          }          return {
             ...acc,
             hasBudget,
             budgetAmount,

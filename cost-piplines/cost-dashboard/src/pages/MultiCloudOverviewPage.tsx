@@ -709,7 +709,7 @@ export function MultiCloudOverviewPage() {
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
   }, [awsBudgets, awsUnbudgeted, awsAccountMap, selectedAwsAccount, awsLatestMonth]);
 
-  const top10AwsExceeded: ExceededItem[] = useMemo(() => {
+  const allAwsExceeded: ExceededItem[] = useMemo(() => {
     const list: ExceededItem[] = [];
 
     const buildAwsHref = (id?: string, name?: string) => {
@@ -745,8 +745,9 @@ export function MultiCloudOverviewPage() {
         });
       }
     });
-    return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
+    return list.sort((a, b) => b.spend - a.spend);
   }, [awsBudgets, awsAccountMap, selectedAwsAccount, awsLatestMonth]);
+  const top10AwsExceeded = allAwsExceeded.slice(0, 10);
 
   // =========================================================================
   // Azure Governance Data
@@ -829,7 +830,7 @@ export function MultiCloudOverviewPage() {
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
   }, [azureBudgets, azureUnbudgeted, azureLatestMonth]);
 
-  const top10AzureExceeded: ExceededItem[] = useMemo(() => {
+  const allAzureExceeded: ExceededItem[] = useMemo(() => {
     const list: ExceededItem[] = [];
 
     const buildAzureHref = (id?: string, name?: string) => {
@@ -863,8 +864,9 @@ export function MultiCloudOverviewPage() {
         });
       }
     });
-    return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
+    return list.sort((a, b) => b.spend - a.spend);
   }, [azureBudgets, azureLatestMonth]);
+  const top10AzureExceeded = allAzureExceeded.slice(0, 10);
 
   // =========================================================================
   // GCP Governance Data
@@ -927,7 +929,7 @@ export function MultiCloudOverviewPage() {
     return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
   }, [gcpProjects, gcpBudgets]);
 
-  const top10GcpExceeded: ExceededItem[] = useMemo(() => {
+  const allGcpExceeded: ExceededItem[] = useMemo(() => {
     const list: ExceededItem[] = [];
     const seen = new Set<string>();
 
@@ -975,8 +977,9 @@ export function MultiCloudOverviewPage() {
       }
     });
 
-    return list.sort((a, b) => b.spend - a.spend).slice(0, 10);
+    return list.sort((a, b) => b.spend - a.spend);
   }, [gcpProjects, gcpBudgets]);
+  const top10GcpExceeded = allGcpExceeded.slice(0, 10);
 
   const handleSyncAzureBudgets = async () => {
     setSyncingAzure(true);
@@ -1095,6 +1098,18 @@ export function MultiCloudOverviewPage() {
         {/* MULTI-CLOUD EXECUTIVE COMMAND CENTER (AWS | AZURE | GCP)          */}
         {/* ================================================================= */}
         <main className="flex-1 p-4 sm:p-5 space-y-5">
+          {isAdmin && (allAwsExceeded.length + allAzureExceeded.length + allGcpExceeded.length) > 0 && (
+            <button
+              type="button"
+              onClick={() => document.getElementById("all-over-budget")?.scrollIntoView({ behavior: "smooth" })}
+              className="w-full flex items-center justify-between rounded-lg border border-rose-300 bg-rose-50 dark:bg-rose-950/30 px-4 py-2 text-xs text-rose-700 dark:text-rose-300 hover:bg-rose-100 cursor-pointer"
+            >
+              <span className="font-semibold">
+                {allAwsExceeded.length + allAzureExceeded.length + allGcpExceeded.length} accounts are over budget across AWS, Azure and GCP
+              </span>
+              <span className="underline">View all ↓</span>
+            </button>
+          )}
           <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
           {/* =============================================================== */}
           {/* =============================================================== */}
@@ -1565,6 +1580,73 @@ export function MultiCloudOverviewPage() {
           {/* ================================================================= */}
           {/* UNIFIED MULTI-CLOUD MANUAL BUDGET ALERTS & INSTANT EMAILS         */}
           {/* ================================================================= */}
+          {isAdmin && (() => {
+            const rows = [...allAwsExceeded, ...allAzureExceeded, ...allGcpExceeded].sort(
+              (a, b) => (b.spend - Number(b.budgetLimit || 0)) - (a.spend - Number(a.budgetLimit || 0))
+            );
+            return (
+              <div id="all-over-budget" className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 mb-6 scroll-mt-4">
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="h-4 w-4 text-rose-500" />
+                    <span className="text-sm font-bold">All Over-Budget Accounts</span>
+                  </div>
+                  <Badge variant="outline" className="text-[10px] font-semibold text-rose-600 bg-rose-50 border-rose-300">
+                    {rows.length} over budget
+                  </Badge>
+                </div>
+                {rows.length === 0 ? (
+                  <div className="text-xs text-muted-foreground py-6 text-center">No accounts are over budget.</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="text-left text-[10px] uppercase tracking-wider text-muted-foreground border-b">
+                          <th className="py-2 px-3">Cloud</th>
+                          <th className="py-2 px-3">Account</th>
+                          <th className="py-2 px-3">Owner</th>
+                          <th className="py-2 px-3 text-right">Spend</th>
+                          <th className="py-2 px-3 text-right">Budget</th>
+                          <th className="py-2 px-3 text-right">Over By</th>
+                          <th className="py-2 px-3 text-right">Used</th>
+                          <th className="py-2 px-3">Note</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((r) => {
+                          const limit = Number(r.budgetLimit || 0);
+                          const note = exceededNotes[exceededKey(r)];
+                          const fmtN = (n: number) => `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+                          return (
+                            <tr
+                              key={exceededKey(r)}
+                              className="border-b last:border-0 cursor-pointer hover:bg-rose-50/60 dark:hover:bg-rose-950/20"
+                              onClick={() => setSelectedExceeded(r)}
+                            >
+                              <td className="py-2 px-3 font-semibold uppercase">{r.provider}</td>
+                              <td className="py-2 px-3">
+                                <div className="font-semibold">{r.name}</div>
+                                <div className="text-[10px] font-mono text-muted-foreground">{r.id}</div>
+                              </td>
+                              <td className="py-2 px-3">{r.owner?.name || "Unassigned"}</td>
+                              <td className="py-2 px-3 text-right font-mono">{fmtN(r.spend)}</td>
+                              <td className="py-2 px-3 text-right font-mono">{fmtN(limit)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-rose-600 font-semibold">{fmtN(r.spend - limit)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-bold text-rose-600">{r.utilizationPct}%</td>
+                              <td className="py-2 px-3 max-w-[200px] truncate text-muted-foreground" title={note || ""}>
+                                {note || "—"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           <ManualBudgetAlertsSection defaultProvider="all" />
         </main>
 
