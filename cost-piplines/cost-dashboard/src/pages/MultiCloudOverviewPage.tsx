@@ -590,6 +590,22 @@ export function MultiCloudOverviewPage() {
     });
   };
   const exceededKey = (it: ExceededItem) => `${it.provider}:${it.id || it.name}`;
+  const [resolvedItems, setResolvedItems] = useState<Record<string, boolean>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("overBudgetResolved") || "{}");
+    } catch {
+      return {};
+    }
+  });
+  const setResolved = (key: string, on: boolean) => {
+    setResolvedItems((prev) => {
+      const next = { ...prev };
+      if (on) next[key] = true;
+      else delete next[key];
+      localStorage.setItem("overBudgetResolved", JSON.stringify(next));
+      return next;
+    });
+  };
   const pickOwner = (row: any) => ({
     name: row?.ownerName ?? row?.Owner ?? row?.owner ?? row?.["Owner Name"] ?? null,
     email: row?.email ?? row?.ownerEmail ?? row?.Email ?? row?.["Owner Email"] ?? null,
@@ -1620,7 +1636,11 @@ export function MultiCloudOverviewPage() {
                           return (
                             <tr
                               key={exceededKey(r)}
-                              className="border-b last:border-0 cursor-pointer hover:bg-rose-50/60 dark:hover:bg-rose-950/20"
+                              className={`border-b last:border-0 cursor-pointer ${
+                                resolvedItems[exceededKey(r)]
+                                  ? "bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100/70"
+                                  : "hover:bg-rose-50/60 dark:hover:bg-rose-950/20"
+                              }`}
                               onClick={() => setSelectedExceeded(r)}
                             >
                               <td className="py-2 px-3 font-semibold uppercase">{r.provider}</td>
@@ -1634,6 +1654,11 @@ export function MultiCloudOverviewPage() {
                               <td className="py-2 px-3 text-right font-mono text-rose-600 font-semibold">{fmtN(r.spend - limit)}</td>
                               <td className="py-2 px-3 text-right font-mono font-bold text-rose-600">{r.utilizationPct}%</td>
                               <td className="py-2 px-3 max-w-[200px] truncate text-muted-foreground" title={note || ""}>
+                                {resolvedItems[exceededKey(r)] && (
+                                  <span className="mr-1.5 inline-block rounded border border-emerald-400 bg-emerald-100 px-1.5 text-[9px] font-bold text-emerald-700">
+                                    GREEN
+                                  </span>
+                                )}
                                 {note || "—"}
                               </td>
                             </tr>
@@ -1693,13 +1718,26 @@ export function MultiCloudOverviewPage() {
                 />
                 <div className="flex justify-between items-center">
                   <span className="text-[10px] text-muted-foreground">Saved automatically</span>
-                  <button
-                    className="text-xs px-3 py-1 rounded-md border border-rose-300 text-rose-700 hover:bg-rose-50 disabled:opacity-40"
-                    disabled={!exceededNotes[exceededKey(selectedExceeded)]}
-                    onClick={() => updateExceededNote(exceededKey(selectedExceeded), "")}
-                  >
-                    Dispute
-                  </button>
+                  {resolvedItems[exceededKey(selectedExceeded)] ? (
+                    <button
+                      className="text-xs px-3 py-1 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-50"
+                      onClick={() => setResolved(exceededKey(selectedExceeded), false)}
+                    >
+                      Reopen
+                    </button>
+                  ) : (
+                    <button
+                      className="text-xs px-3 py-1 rounded-md border border-emerald-500 bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40"
+                      disabled={!exceededNotes[exceededKey(selectedExceeded)]?.trim()}
+                      title="Write a note first"
+                      onClick={() => {
+                        setResolved(exceededKey(selectedExceeded), true);
+                        setSelectedExceeded(null);
+                      }}
+                    >
+                      Turn to Green
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
