@@ -1589,7 +1589,7 @@ export function MultiCloudOverviewPage() {
                 <div className="flex items-center justify-between mb-3">
                   <div className="flex items-center gap-2">
                     <AlertCircle className="h-4 w-4 text-rose-500" />
-                    <span className="text-sm font-bold">All Over-Budget Accounts</span>
+                    <span className="text-sm font-bold">Action Items</span>
                   </div>
                   <Badge variant="outline" className="text-[10px] font-semibold text-rose-600 bg-rose-50 border-rose-300">
                     {rows.length} over budget
