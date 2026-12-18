@@ -57,6 +57,9 @@ interface AzureBudgetRow {
   "% Utilized": number;
   Status: string;
   "Permission Error"?: string;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
+  wbsCode?: string | null;
 }
 
 const DEFAULT_AWS_ACCOUNTS: AccountOption[] = [

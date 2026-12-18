@@ -4,10 +4,15 @@ import {
   buildAzureSubscriptionOwnerDirectory,
   expandCorporateEmailAliases,
   extractEmails,
+  formatOwnerNameFromEmail,
+  isGenericAlertEmail,
   normalizeSubscriptionId,
   resolveAzureAlertRecipients,
   resolveAzureFallbackEmails,
+  resolveAzureOwnerDisplay,
   resolveGlobalAlertCcEmails,
+  SHARED_ADMIN_SUB_THRESHOLD,
+  type AzureBudgetContactRow,
   type RawRgRow,
   type RawRbacRow,
   type RawSubRow,
@@ -243,6 +248,203 @@ function runSelfCheck() {
   // Non-corporate domains must NOT expand to corporate domains
   const externalAliases = expandCorporateEmailAliases('user@gmail.com');
   assert.deepEqual(Array.from(externalAliases), ['user@gmail.com']);
+
+  // 7. Display owner resolution (WBS, Graph displayName, generic DL skip, shared-admin ranking, RG isolation)
+  assert.equal(formatOwnerNameFromEmail('nitesh.1.sharma@coforge.com'), 'Nitesh Sharma');
+  assert.equal(formatOwnerNameFromEmail('anand.shankar@coforge.com'), 'Anand Shankar');
+  assert.equal(isGenericAlertEmail('gbl-aws-emailalerts@coforge.com'), true);
+  assert.equal(isGenericAlertEmail('shruti.bansal@coforge.com'), false);
+
+  const dispSubs: RawSubRow[] = [
+    {
+      subscriptionId: 'sub-tag',
+      name: 'Tagged Sub',
+      tags: {
+        Owner: 'anand.shankar@coforge.com',
+        'WBS Code': '14090-CIMS-SZ4-INVT',
+      },
+    },
+    {
+      subscriptionId: 'sub-sibling',
+      name: 'Momentum(sandboxes)',
+      tags: { 'Project Code': '15350-1' },
+    },
+    {
+      subscriptionId: 'sub-rbac-shared',
+      name: 'Zscaler for Users',
+      tags: {},
+    },
+    {
+      subscriptionId: 'sub-plain',
+      name: 'Plain Tag Sub',
+      tags: { 'Owner Name': 'Ranjith Dandala', POC: 'Unassigned' },
+    },
+    {
+      subscriptionId: 'sub-placeholder',
+      name: 'Placeholder Sub',
+      tags: { Owner: 'Unassigned' },
+    },
+    {
+      subscriptionId: 'sub-dl-only',
+      name: 'DL Only Sub',
+      tags: {},
+    },
+  ];
+  const dispRgs: RawRgRow[] = [
+    {
+      subscriptionId: 'sub-sibling',
+      name: 'rg-u-shreya.6.gupta',
+      tags: { Owner: 'shreya.6.gupta@coforge.com' },
+    },
+  ];
+  const dispRbac: RawRbacRow[] = [
+    { subscriptionId: 'sub-rbac-shared', scope: '/subscriptions/sub-rbac-shared', principalId: 'p-shared-admin', principalType: 'User' },
+    { subscriptionId: 'sub-rbac-shared', scope: '/subscriptions/sub-rbac-shared', principalId: 'p-dedicated-rbac', principalType: 'User' },
+    { subscriptionId: 'sub-tag', scope: '/subscriptions/sub-tag', principalId: 'p-shared-admin', principalType: 'User' },
+    { subscriptionId: 'sub-plain', scope: '/subscriptions/sub-plain', principalId: 'p-shared-admin', principalType: 'User' },
+  ];
+  const dispPrincipals = new Map<string, ResolvedPrincipal>([
+    ['p-shared-admin', { displayName: 'Adarsh Gupta', emailOrUpn: 'adarsh.1.gupta@coforge.com', odataType: '#microsoft.graph.user' }],
+    ['p-dedicated-rbac', { displayName: 'Sachin Makhija', emailOrUpn: 'sachin.makhija@coforge.com', odataType: '#microsoft.graph.user' }],
+    ['p-anand', { displayName: 'Anand Shankar', emailOrUpn: 'anand.shankar@coforge.com', odataType: '#microsoft.graph.user' }],
+    ['p-ankit', { displayName: 'Ankit Agarwal', emailOrUpn: 'ankit.a@coforge.com', odataType: '#microsoft.graph.user' }],
+  ]);
+
+  const dispDir = buildAzureSubscriptionOwnerDirectory(dispSubs, dispRgs, dispRbac, dispPrincipals);
+  const tagDirEntry = dispDir.get('sub-tag')!;
+  assert.equal(tagDirEntry.wbsCode, '14090-CIMS-SZ4-INVT');
+  assert.equal(tagDirEntry.displayNameByEmail?.get('anand.shankar@coforge.com'), 'Anand Shankar');
+  assert.equal(tagDirEntry.subCountByEmail?.get('adarsh.1.gupta@coforge.com'), 3);
+  assert.equal(dispDir.get('sub-plain')?.subOwnerTagName, 'Ranjith Dandala');
+  assert.equal(dispDir.get('sub-placeholder')?.subOwnerTagName, null);
+
+  // (a) Generic DL budget contact skips to subscription owner tag + Graph display name + WBS
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-tag',
+      subscriptionName: 'Tagged Sub',
+      budgetContactEmails: '["gbl-aws-emailalerts@coforge.com"]',
+      ownerDirectory: dispDir,
+    }),
+    {
+      ownerName: 'Anand Shankar',
+      ownerEmail: 'anand.shankar@coforge.com',
+      wbsCode: '14090-CIMS-SZ4-INVT',
+    }
+  );
+
+  // (b) Sibling subscription-scoped budget resolves monthly-cap-peak-avg; RG sandbox budgets do NOT bleed upward
+  const syncedSiblings: AzureBudgetContactRow[] = [
+    {
+      subscriptionId: 'sub-sibling',
+      subscriptionName: 'Momentum(sandboxes)',
+      scopeType: 'RESOURCE_GROUP',
+      resourceGroup: 'rg-u-shreya.6.gupta',
+      contactEmails: '["shreya.6.gupta@coforge.com"]',
+      status: 'BUDGETED',
+      amount: 100,
+    },
+    {
+      subscriptionId: 'sub-sibling',
+      subscriptionName: 'Momentum(sandboxes)',
+      scopeType: 'SUBSCRIPTION',
+      resourceGroup: null,
+      contactEmails: '["adarsh.1.gupta@coforge.com", "ankit.a@coforge.com"]',
+      status: 'BUDGETED',
+      amount: 5000,
+    },
+  ];
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-sibling',
+      subscriptionName: 'Momentum(sandboxes)',
+      budgetContactEmails: '["gbl-aws-emailalerts@coforge.com"]',
+      syncedAzureBudgets: syncedSiblings,
+      ownerDirectory: dispDir,
+      sharedAdminThreshold: 3,
+    }),
+    {
+      ownerName: 'Ankit Agarwal',
+      ownerEmail: 'ankit.a@coforge.com',
+      wbsCode: '15350-1',
+    }
+  );
+
+  // (c) RG-scoped budget resolves from same-RG contact/tag before subscription-level fallback
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-sibling',
+      subscriptionName: 'Momentum(sandboxes)',
+      resourceGroup: 'rg-u-shreya.6.gupta',
+      budgetContactEmails: null,
+      syncedAzureBudgets: syncedSiblings,
+      ownerDirectory: dispDir,
+    }),
+    {
+      ownerName: 'Shreya Gupta',
+      ownerEmail: 'shreya.6.gupta@coforge.com',
+      wbsCode: '15350-1',
+    }
+  );
+
+  // (d) Shared admin deprioritized vs dedicated RBAC owner, but used when sole owner
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-rbac-shared',
+      subscriptionName: 'Zscaler for Users',
+      budgetContactEmails: '["gbl-aws-emailalerts@coforge.com"]',
+      ownerDirectory: dispDir,
+      sharedAdminThreshold: 3,
+    }),
+    {
+      ownerName: 'Sachin Makhija',
+      ownerEmail: 'sachin.makhija@coforge.com',
+      wbsCode: null,
+    }
+  );
+  // Make sure SHARED_ADMIN_SUB_THRESHOLD is 15 and shared admin still works as sole fallback
+  assert.equal(SHARED_ADMIN_SUB_THRESHOLD, 15);
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-placeholder',
+      subscriptionName: 'Placeholder Sub',
+      ownerDirectory: dispDir,
+    }),
+    {
+      ownerName: null,
+      ownerEmail: null,
+      wbsCode: null,
+    }
+  );
+
+  // (e) Plain-text owner tag fallback when no curated email exists
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-plain',
+      subscriptionName: 'Plain Tag Sub',
+      ownerDirectory: dispDir,
+    }),
+    {
+      ownerName: 'Ranjith Dandala',
+      ownerEmail: null,
+      wbsCode: null,
+    }
+  );
+
+  // (f) Generic DL only with no other owner returns null (not "Gbl Aws Emailalerts")
+  assert.deepEqual(
+    resolveAzureOwnerDisplay({
+      subscriptionId: 'sub-dl-only',
+      subscriptionName: 'DL Only Sub',
+      budgetContactEmails: '["gbl-aws-emailalerts@coforge.com"]',
+      ownerDirectory: dispDir,
+    }),
+    {
+      ownerName: null,
+      ownerEmail: null,
+      wbsCode: null,
+    }
+  );
 
   console.log('✅ accountOwnershipService self-check passed!');
 }

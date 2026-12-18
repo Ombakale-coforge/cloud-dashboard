@@ -347,6 +347,25 @@ async function runDbAndRouteTests() {
     assert.equal(aeronovaAnnual['Time Grain'], 'Annually');
     assert.equal(aeronovaAnnual['Budget Limit'], 1000);
 
+    for (const row of latestBudgets) {
+      assert.ok('ownerName' in row, 'budgets_overview row must include ownerName');
+      assert.ok('ownerEmail' in row, 'budgets_overview row must include ownerEmail');
+      assert.ok('wbsCode' in row, 'budgets_overview row must include wbsCode');
+      assert.notEqual(row.ownerName, undefined, 'ownerName must not be undefined');
+      assert.notEqual(row.ownerEmail, undefined, 'ownerEmail must not be undefined');
+      assert.notEqual(row.wbsCode, undefined, 'wbsCode must not be undefined');
+    }
+    assert.ok(
+      typeof aeronovaAnnual.ownerName === 'string' && aeronovaAnnual.ownerName.length > 0,
+      `Expected Aeronova ownerName to be populated, got ${aeronovaAnnual.ownerName}`
+    );
+    assert.ok(
+      typeof aeronovaAnnual.ownerEmail === 'string' &&
+        aeronovaAnnual.ownerEmail.includes('@') &&
+        !aeronovaAnnual.ownerEmail.includes('emailalerts'),
+      `Expected Aeronova ownerEmail to be a human contact, got ${aeronovaAnnual.ownerEmail}`
+    );
+
     // 5. Historical month (2026-10) RG budget resolution pulls from azure_report_by_resource_group
     const boOct = await getJson(baseUrl, '/api/azure/dataset/budgets_overview?month=2026-10');
     assert.equal(boOct.status, 200);

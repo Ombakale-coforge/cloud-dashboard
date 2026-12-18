@@ -4,7 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../db.ts';
 import { categorizeAzureService } from './azure-categories.ts';
-import { getAzureArmSubscriptions, type ArmSubscriptionSummary } from '../services/accountOwnershipService.ts';
+import {
+  getAzureArmSubscriptions,
+  getAzureSubscriptionOwnerDirectory,
+  resolveAzureOwnerDisplay,
+  type ArmSubscriptionSummary,
+  type AzureSubscriptionOwnerEntry,
+} from '../services/accountOwnershipService.ts';
 
 function stripSubPrefix(v?: string | null): string {
   return (v || '').trim().replace(/^\/?subscriptions\//i, '').replace(/\/+$/, '').toLowerCase();
@@ -683,18 +689,25 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
       }
 
       case 'budgets_overview': {
-        const [budgets, allSubRecords, allRgRecords] = await Promise.all([
-          prisma.azureSubscriptionBudget.findMany({
-            where: { status: 'BUDGETED' },
-            orderBy: { amount: 'desc' },
-          }),
-          prisma.azureReportBySubscription.findMany({
-            where: { reportRunId },
-          }),
-          prisma.azureReportByResourceGroup.findMany({
-            where: { reportRunId },
-          }),
-        ]);
+        const [budgets, allSubRecords, allRgRecords, manualAzureBudgets, ownerDirectory] =
+          await Promise.all([
+            prisma.azureSubscriptionBudget.findMany({
+              where: { status: 'BUDGETED' },
+              orderBy: { amount: 'desc' },
+            }),
+            prisma.azureReportBySubscription.findMany({
+              where: { reportRunId },
+            }),
+            prisma.azureReportByResourceGroup.findMany({
+              where: { reportRunId },
+            }),
+            prisma.cloudAccountBudget
+              .findMany({ where: { cloudProvider: 'azure', isActive: true } })
+              .catch(() => []),
+            getAzureSubscriptionOwnerDirectory({ timeoutMs: 15000 }).catch(
+              () => new Map<string, AzureSubscriptionOwnerEntry>()
+            ),
+          ]);
 
         const effectiveMonth = targetMonth || getLatestMonth(allSubRecords);
 
@@ -739,6 +752,16 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             status = 'Warning';
           }
 
+          const owner = resolveAzureOwnerDisplay({
+            subscriptionId: b.subscriptionId,
+            subscriptionName: b.subscriptionName,
+            resourceGroup: isRg ? b.resourceGroup : null,
+            budgetContactEmails: b.contactEmails,
+            manualAzureBudgets,
+            syncedAzureBudgets: activeBudgets,
+            ownerDirectory,
+          });
+
           return {
             'Linked Account': b.subscriptionName || b.subscriptionId,
             'Account ID': b.subscriptionId,
@@ -759,6 +782,9 @@ router.get('/dataset/:filename', async (req: Request, res: Response) => {
             '% Utilized': percentUsed,
             Status: status,
             'Permission Error': b.errorMessage || '',
+            ownerName: owner.ownerName ?? null,
+            ownerEmail: owner.ownerEmail ?? null,
+            wbsCode: owner.wbsCode ?? null,
           };
         });
 

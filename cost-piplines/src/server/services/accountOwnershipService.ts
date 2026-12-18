@@ -9,8 +9,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const OWNER_ROLE_DEF_GUID = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635';
-const OWNER_TAG_KEY_PATTERN =
+export const SHARED_ADMIN_SUB_THRESHOLD = 15;
+export const OWNER_TAG_KEY_PATTERN =
   /(owner|created[\s_-]*by|creator|managed[\s_-]*by|contact|poc|spoc|manager|lead|team|maintainer|email|author|request(?:or|er))/i;
+const OWNER_NAME_TAG_KEY_PATTERN =
+  /^((account|project|sub(?:scription)?|app(?:lication)?|business|technical|resource)[\s_-]*)?(owner|contact|poc|spoc|manager|lead|created[\s_-]*by|request(?:or|er))([\s_-]*name)?$/i;
+const PLACEHOLDER_OWNER_RE =
+  /^(unknown|unassigned|none|n\/a|na|nil|null|tbd|pending|-+|_+)$/i;
+const GENERIC_ALERT_LOCAL_RE =
+  /(email[-_.]?alerts?|cost[-_.]?alerts?|budget[-_.]?alerts?|finops[-_.]?alerts?|cloud\.support|no[-_.]?reply|noreply|donotreply)/i;
 const EMAIL_EXTRACT_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const CORPORATE_EQUIVALENT_DOMAINS = [
@@ -89,6 +96,11 @@ export interface AzureSubscriptionOwnerEntry {
   rgTagEmailsByRg: Map<string, string[]>;
   rbacSubOwnerEmails: string[];
   rbacRgOwnerEmailsByRg: Map<string, string[]>;
+  wbsCode?: string | null;
+  subOwnerTagName?: string | null;
+  rgOwnerTagNameByRg?: Map<string, string>;
+  displayNameByEmail?: Map<string, string>;
+  subCountByEmail?: Map<string, number>;
 }
 
 export interface AzureManualBudgetContactRow {
@@ -376,6 +388,9 @@ export function buildAzureSubscriptionOwnerDirectory(
       rgTagEmailsByRg: Map<string, Set<string>>;
       rbacSubOwnerEmails: Set<string>;
       rbacRgOwnerEmailsByRg: Map<string, Set<string>>;
+      wbsCode: string | null;
+      subOwnerTagName: string | null;
+      rgOwnerTagNameByRg: Map<string, string>;
     }
   >();
 
@@ -391,6 +406,9 @@ export function buildAzureSubscriptionOwnerDirectory(
         rgTagEmailsByRg: new Map(),
         rbacSubOwnerEmails: new Set(),
         rbacRgOwnerEmailsByRg: new Map(),
+        wbsCode: null,
+        subOwnerTagName: null,
+        rgOwnerTagNameByRg: new Map(),
       };
       buckets.set(subId, entry);
     } else if (entry.subscriptionName === entry.subscriptionId && clean(subName)) {
@@ -409,9 +427,32 @@ export function buildAzureSubscriptionOwnerDirectory(
     emails.forEach((em) => set!.add(em));
   };
 
+  const extractPlainOwnerTagName = (
+    tags: Record<string, unknown> | null | undefined
+  ): string | null => {
+    if (!tags || typeof tags !== 'object') return null;
+    for (const [rawK, rawV] of Object.entries(tags)) {
+      const k = clean(rawK);
+      const v = clean(rawV);
+      if (!k || !v || !OWNER_NAME_TAG_KEY_PATTERN.test(k)) continue;
+      if (v.includes('@') || PLACEHOLDER_OWNER_RE.test(v)) continue;
+      return v;
+    }
+    return null;
+  };
+
   for (const s of subs) {
     const entry = getOrCreate(s.subscriptionId, s.name);
-    if (!entry || !s.tags || typeof s.tags !== 'object') continue;
+    if (!entry) continue;
+    if (!entry.wbsCode) {
+      entry.wbsCode =
+        pickTagValue(s.tags, /^(project[\s_]*code|wbs([\s_]*code)?)$/i) ||
+        pickTagValue(s.tags, /^(cost[\s_]*(center|centre|code)([\s_]*code)?|cc([\s_]*code)?)$/i);
+    }
+    if (!entry.subOwnerTagName) {
+      entry.subOwnerTagName = extractPlainOwnerTagName(s.tags);
+    }
+    if (!s.tags || typeof s.tags !== 'object') continue;
     for (const [rawK, rawV] of Object.entries(s.tags)) {
       const k = clean(rawK);
       if (!k || !OWNER_TAG_KEY_PATTERN.test(k)) continue;
@@ -425,6 +466,10 @@ export function buildAzureSubscriptionOwnerDirectory(
     const entry = getOrCreate(rg.subscriptionId);
     const rgKey = clean(rg.name).toLowerCase();
     if (!entry || !rgKey || !rg.tags || typeof rg.tags !== 'object') continue;
+    if (!entry.rgOwnerTagNameByRg.has(rgKey)) {
+      const plainName = extractPlainOwnerTagName(rg.tags);
+      if (plainName) entry.rgOwnerTagNameByRg.set(rgKey, plainName);
+    }
     for (const [rawK, rawV] of Object.entries(rg.tags)) {
       const k = clean(rawK);
       if (!k || !OWNER_TAG_KEY_PATTERN.test(k)) continue;
@@ -451,6 +496,30 @@ export function buildAzureSubscriptionOwnerDirectory(
     }
   }
 
+  const displayNameByEmail = new Map<string, string>();
+  for (const p of resolvedPrincipals.values()) {
+    if (!isHumanOrGroupPrincipal(undefined, p.odataType)) continue;
+    const dName = clean(p.displayName);
+    if (!dName || !p.emailOrUpn) continue;
+    for (const em of extractEmails(p.emailOrUpn)) {
+      if (!displayNameByEmail.has(em)) {
+        displayNameByEmail.set(em, dName);
+      }
+    }
+  }
+
+  const subCountByEmail = new Map<string, number>();
+  for (const b of buckets.values()) {
+    const subEmails = new Set<string>();
+    b.subTagEmails.forEach((em) => subEmails.add(em));
+    b.rbacSubOwnerEmails.forEach((em) => subEmails.add(em));
+    for (const set of b.rgTagEmailsByRg.values()) set.forEach((em) => subEmails.add(em));
+    for (const set of b.rbacRgOwnerEmailsByRg.values()) set.forEach((em) => subEmails.add(em));
+    for (const em of subEmails) {
+      subCountByEmail.set(em, (subCountByEmail.get(em) || 0) + 1);
+    }
+  }
+
   const out = new Map<string, AzureSubscriptionOwnerEntry>();
   for (const [subId, b] of buckets.entries()) {
     const rgTagEmailsByRg = new Map<string, string[]>();
@@ -468,6 +537,11 @@ export function buildAzureSubscriptionOwnerDirectory(
       rgTagEmailsByRg,
       rbacSubOwnerEmails: Array.from(b.rbacSubOwnerEmails),
       rbacRgOwnerEmailsByRg,
+      wbsCode: b.wbsCode,
+      subOwnerTagName: b.subOwnerTagName,
+      rgOwnerTagNameByRg: b.rgOwnerTagNameByRg,
+      displayNameByEmail,
+      subCountByEmail,
     });
   }
   return out;
@@ -628,6 +702,221 @@ export function resolveAzureAlertRecipients(params: {
     sourcesUsed: [],
     usedFallback: true,
   };
+}
+
+export function isGenericAlertEmail(
+  email: string,
+  extraGenericEmails?: string[]
+): boolean {
+  const norm = clean(email).toLowerCase();
+  if (!norm) return true;
+  if (extraGenericEmails?.some((e) => clean(e).toLowerCase() === norm)) {
+    return true;
+  }
+  const localPart = norm.split('@')[0] || '';
+  return GENERIC_ALERT_LOCAL_RE.test(localPart);
+}
+
+export function formatOwnerNameFromEmail(email: string): string {
+  const norm = clean(email).toLowerCase();
+  const localPart = norm.split('@')[0] || '';
+  if (!localPart) return '';
+  const rawTokens = localPart.split(/[._-]+/).filter(Boolean);
+  if (rawTokens.length === 0) return '';
+  const nonDigitTokens = rawTokens.filter((t) => !/^\d+$/.test(t));
+  const tokens = nonDigitTokens.length > 0 ? nonDigitTokens : rawTokens;
+  return tokens
+    .map((t) => t.charAt(0).toUpperCase() + t.slice(1))
+    .join(' ');
+}
+
+export interface AzureOwnerDisplay {
+  ownerName: string | null;
+  ownerEmail: string | null;
+  wbsCode: string | null;
+}
+
+export function resolveAzureOwnerDisplay(params: {
+  subscriptionId: string;
+  subscriptionName?: string | null;
+  resourceGroup?: string | null;
+  budgetContactEmails?: string | string[] | null;
+  manualAzureBudgets?: AzureManualBudgetContactRow[];
+  syncedAzureBudgets?: AzureBudgetContactRow[];
+  ownerDirectory?: Map<string, AzureSubscriptionOwnerEntry>;
+  rbacExcludeEmails?: string | string[] | null;
+  extraGenericEmails?: string[];
+  sharedAdminThreshold?: number;
+}): AzureOwnerDisplay {
+  const cleanSubId = normalizeSubscriptionId(params.subscriptionId);
+  const normSubName = normalizeDisplayName(params.subscriptionName);
+  const rgLower = clean(params.resourceGroup).toLowerCase();
+  const threshold = params.sharedAdminThreshold ?? SHARED_ADMIN_SUB_THRESHOLD;
+
+  let dirEntry = cleanSubId ? params.ownerDirectory?.get(cleanSubId) : undefined;
+  if (!dirEntry && normSubName && params.ownerDirectory) {
+    for (const candidate of params.ownerDirectory.values()) {
+      if (normalizeDisplayName(candidate.subscriptionName) === normSubName) {
+        dirEntry = candidate;
+        break;
+      }
+    }
+  }
+  const wbsCode = dirEntry?.wbsCode ?? null;
+
+  const pickBestHumanEmail = (rawEmails: string[]): string | null => {
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawEmails) {
+      const em = clean(raw).toLowerCase();
+      if (!em || seen.has(em)) continue;
+      seen.add(em);
+      if (!isGenericAlertEmail(em, params.extraGenericEmails)) {
+        candidates.push(em);
+      }
+    }
+    if (candidates.length === 0) return null;
+    const dedicated = candidates.find(
+      (em) => (dirEntry?.subCountByEmail?.get(em) ?? 0) < threshold
+    );
+    return dedicated || candidates[0];
+  };
+
+  const resolveName = (email: string, preferredName?: string | null): string | null => {
+    const pref = clean(preferredName);
+    if (pref) return pref;
+    const graphName = clean(dirEntry?.displayNameByEmail?.get(email));
+    if (graphName) return graphName;
+    const formatted = formatOwnerNameFromEmail(email);
+    return formatted || null;
+  };
+
+  // Tier 1: Manual FinOps budgets (cloud_account_budgets)
+  const activeManual = (params.manualAzureBudgets || []).filter((b) => b.isActive !== false);
+  const matchedManual = activeManual.filter((b) => {
+    const bId = normalizeSubscriptionId(b.accountId);
+    const bName = normalizeDisplayName(b.accountName);
+    const bIdAsName = normalizeDisplayName(b.accountId);
+    return (
+      (cleanSubId && bId === cleanSubId) ||
+      (normSubName && (bName === normSubName || bIdAsName === normSubName))
+    );
+  });
+  let manualContactName: string | null = null;
+  const manualEmails: string[] = [];
+  for (const m of matchedManual) {
+    if (!manualContactName && clean(m.contactName)) {
+      manualContactName = clean(m.contactName);
+    }
+    manualEmails.push(...parseEmailSources(m.alertEmails?.length ? m.alertEmails : m.alertEmail));
+  }
+  const manualEmail = pickBestHumanEmail(manualEmails);
+  if (manualEmail || manualContactName) {
+    return {
+      ownerName: manualEmail ? resolveName(manualEmail, manualContactName) : manualContactName,
+      ownerEmail: manualEmail,
+      wbsCode,
+    };
+  }
+
+  // Tier 2: Curated non-generic emails
+  // (a) This budget's own contactEmails
+  const ownBudgetEmail = pickBestHumanEmail(parseEmailSources(params.budgetContactEmails));
+  if (ownBudgetEmail) {
+    return { ownerName: resolveName(ownBudgetEmail), ownerEmail: ownBudgetEmail, wbsCode };
+  }
+
+  // (b) RG Owner tag (when RG-scoped) -> Subscription Owner tag
+  if (dirEntry) {
+    if (rgLower) {
+      const rgTagEmail = pickBestHumanEmail(dirEntry.rgTagEmailsByRg.get(rgLower) || []);
+      if (rgTagEmail) {
+        return { ownerName: resolveName(rgTagEmail), ownerEmail: rgTagEmail, wbsCode };
+      }
+    }
+    const subTagEmail = pickBestHumanEmail(dirEntry.subTagEmails);
+    if (subTagEmail) {
+      return { ownerName: resolveName(subTagEmail), ownerEmail: subTagEmail, wbsCode };
+    }
+  }
+
+  // (c) Sibling active ARM budgets on the same subscription (scope-isolated)
+  if (params.syncedAzureBudgets && params.syncedAzureBudgets.length > 0) {
+    const now = new Date();
+    const matchingSiblings = params.syncedAzureBudgets.filter((b) => {
+      if (b.status && b.status !== 'BUDGETED') return false;
+      if (b.amount !== undefined && Number(b.amount || 0) <= 0) return false;
+      if (b.endDate && new Date(b.endDate) < now) return false;
+      const bSubId = normalizeSubscriptionId(b.subscriptionId);
+      const bSubName = normalizeDisplayName(b.subscriptionName);
+      return (cleanSubId && bSubId === cleanSubId) || (normSubName && bSubName === normSubName);
+    });
+
+    if (rgLower) {
+      const sameRgEmails = matchingSiblings
+        .filter((b) => clean(b.resourceGroup).toLowerCase() === rgLower)
+        .flatMap((b) => parseEmailSources(b.contactEmails));
+      const sameRgEmail = pickBestHumanEmail(sameRgEmails);
+      if (sameRgEmail) {
+        return { ownerName: resolveName(sameRgEmail), ownerEmail: sameRgEmail, wbsCode };
+      }
+    }
+
+    const subScopedEmails = matchingSiblings
+      .filter((b) => b.scopeType !== 'RESOURCE_GROUP' && !clean(b.resourceGroup))
+      .flatMap((b) => parseEmailSources(b.contactEmails));
+    const siblingSubEmail = pickBestHumanEmail(subScopedEmails);
+    if (siblingSubEmail) {
+      return { ownerName: resolveName(siblingSubEmail), ownerEmail: siblingSubEmail, wbsCode };
+    }
+  }
+
+  // (d) Hardcoded manual overrides
+  const isManualSubOverride = MANUAL_AZURE_OWNER_SUBSCRIPTIONS.some(
+    (s) =>
+      (cleanSubId && normalizeSubscriptionId(s.id) === cleanSubId) ||
+      (normSubName && normalizeDisplayName(s.name) === normSubName)
+  );
+  if (isManualSubOverride) {
+    const overrideEmail = pickBestHumanEmail(MANUAL_AZURE_OWNER_EMAILS);
+    if (overrideEmail) {
+      return { ownerName: resolveName(overrideEmail), ownerEmail: overrideEmail, wbsCode };
+    }
+  }
+
+  // Tier 3: Plain-text non-email owner tag
+  const plainTagName =
+    (rgLower ? dirEntry?.rgOwnerTagNameByRg?.get(rgLower) : null) ||
+    dirEntry?.subOwnerTagName ||
+    null;
+  if (plainTagName) {
+    return { ownerName: plainTagName, ownerEmail: null, wbsCode };
+  }
+
+  // Tier 4: Azure RBAC Owners (User/Group only, excluding rbacExcludeEmails & generic DLs)
+  const excludeRaw =
+    params.rbacExcludeEmails !== undefined
+      ? params.rbacExcludeEmails
+      : process.env.AZURE_RBAC_EXCLUDE_EMAILS || '';
+  const excludeSet = new Set(parseEmailSources(excludeRaw));
+  const filterRbac = (emails: string[]) => emails.filter((em) => !excludeSet.has(em));
+
+  if (dirEntry) {
+    if (rgLower) {
+      const rgRbacEmail = pickBestHumanEmail(
+        filterRbac(dirEntry.rbacRgOwnerEmailsByRg.get(rgLower) || [])
+      );
+      if (rgRbacEmail) {
+        return { ownerName: resolveName(rgRbacEmail), ownerEmail: rgRbacEmail, wbsCode };
+      }
+    }
+    const subRbacEmail = pickBestHumanEmail(filterRbac(dirEntry.rbacSubOwnerEmails));
+    if (subRbacEmail) {
+      return { ownerName: resolveName(subRbacEmail), ownerEmail: subRbacEmail, wbsCode };
+    }
+  }
+
+  return { ownerName: null, ownerEmail: null, wbsCode };
 }
 
 async function queryAllPages<T>(client: ResourceGraphClient, query: string): Promise<T[]> {
@@ -910,8 +1199,25 @@ async function getAzureOwnershipIndex(forceRefresh = false): Promise<Map<string,
 }
 
 export async function getAzureSubscriptionOwnerDirectory(
-  forceRefresh = false
+  options: boolean | { forceRefresh?: boolean; timeoutMs?: number } = false
 ): Promise<Map<string, AzureSubscriptionOwnerEntry>> {
+  const forceRefresh = typeof options === 'boolean' ? options : Boolean(options?.forceRefresh);
+  const timeoutMs = typeof options === 'object' ? options?.timeoutMs : undefined;
+
+  if (
+    timeoutMs &&
+    !forceRefresh &&
+    (!azureCache.snapshot || azureCache.snapshot.bySub.size === 0)
+  ) {
+    const timeoutPromise = new Promise<Map<string, AzureSubscriptionOwnerEntry>>((resolve) =>
+      setTimeout(() => resolve(azureCache.snapshot?.bySub || new Map()), timeoutMs)
+    );
+    return Promise.race([
+      getAzureOwnershipSnapshot(false).then((s) => s.bySub),
+      timeoutPromise,
+    ]);
+  }
+
   const snapshot = await getAzureOwnershipSnapshot(forceRefresh);
   return snapshot.bySub;
 }
@@ -1077,14 +1383,14 @@ async function getOwnedAwsAccounts(
 
 // Explicit owner assignments: these users are owners of the listed Azure subscriptions
 // (matched by subscription name), in addition to any ownership discovered automatically.
-const MANUAL_AZURE_OWNER_EMAILS = [
+export const MANUAL_AZURE_OWNER_EMAILS = [
   'ashish.jalnapurkar@coforge.com',
   'sharad.patangay@coforge.com',
   'naveen.venkatesh@coforge.com',
   'ajay.v@coforge.com',
   'rupa.1.m@coforge.com',
 ];
-const MANUAL_AZURE_OWNER_SUBSCRIPTIONS = [
+export const MANUAL_AZURE_OWNER_SUBSCRIPTIONS = [
   { id: '242dd8c8-40ae-4f2f-8993-472ec2e05438', name: 'LoanaccelMSB' },
   { id: '201eef49-7632-48f3-815a-d6038fc79755', name: 'Digital Platform team-POC' },
 ];
