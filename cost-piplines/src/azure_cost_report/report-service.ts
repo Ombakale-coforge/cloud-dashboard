@@ -320,3 +320,27 @@ export async function failReportRun(
         },
     });
 }
+
+export async function failStaleReportRuns(
+    prisma = getPrismaClient(),
+    staleAfterMs = 30 * 60 * 1000
+): Promise<number[]> {
+    const cutoff = new Date(Date.now() - staleAfterMs);
+    const staleRuns = await prisma.azureReportRun.findMany({
+        where: { status: 'started', startedAt: { lt: cutoff } },
+        select: { id: true },
+    });
+    if (!staleRuns.length) return [];
+
+    const ids = staleRuns.map((r) => r.id);
+    await prisma.azureReportRun.updateMany({
+        where: { id: { in: ids }, status: 'started' },
+        data: {
+            status: 'failed',
+            completedAt: new Date(),
+            errorMessage:
+                'Marked failed: previous run exited unexpectedly without completing (e.g. OOM crash or process termination)',
+        },
+    });
+    return ids;
+}

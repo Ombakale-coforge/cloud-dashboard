@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -299,6 +300,140 @@ async function main() {
     assert.strictEqual(disabledPlusMissingDigest.healthStatus, 'ACTION REQUIRED');
     assert.deepStrictEqual(disabledPlusMissingDigest.summary.missingJobs, ['daily-cost-report-email']);
     assert.deepStrictEqual(disabledPlusMissingDigest.summary.disabledJobs, ['daily-budget-emails']);
+
+    // 6. Test requireOutput guard on silent exit-0 child vs child with output
+    await assert.rejects(
+      () => runChildWithCapture(process.execPath, ['-e', ''], { requireOutput: true }),
+      /exited 0 with no output/,
+      'requireOutput must reject silent exit-0 child processes'
+    );
+    await runChildWithCapture(
+      process.execPath,
+      ['-e', 'console.log("ok")'],
+      { requireOutput: true }
+    );
+
+    // 7. Test FATAL ERROR / OOM extraction ahead of trailing native stack frames
+    await assert.rejects(
+      () =>
+        runChildWithCapture(process.execPath, [
+          '-e',
+          [
+            'console.error("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory");',
+            'console.error("1: 00007FF78A3690C6 node::SetAbortHandler+54");',
+            'console.error("2: 00007FF78A369604 node::OnFatalError+1284");',
+            'console.error("8: 00007FF788969277 v8::CodeEvent::GetFunctionName+131959");',
+            'console.error("9: 000001D771AB75FA");',
+            'process.exit(134);',
+          ].join(' '),
+        ]),
+      /FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory/,
+      'Non-zero stderr extraction must prioritize FATAL ERROR / OOM line over native stack frames'
+    );
+
+    // 8. Test priority-preserving errorHighlights under noisy stderr + AUDIT_CAPTURED_BY_PARENT propagation
+    let capturedEnvInChild = '';
+    const prevParentFlag = process.env.AUDIT_CAPTURED_BY_PARENT;
+    delete process.env.AUDIT_CAPTURED_BY_PARENT;
+    const noisyCapture = startPipelineRunCapture('daily-data-refresh', {
+      command: 'tsx src/seed_all.ts',
+    });
+    try {
+      await runChildWithCapture(process.execPath, [
+        '-e',
+        [
+          'for (let i = 1; i <= 20; i++) console.error(`[Azure Budget Sync] Wrong Tenant (401) #${i}`);',
+          'console.error("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory");',
+          'console.error("❌ [azure-cost-report] Failed: heap out of memory");',
+          'console.log("PARENT_FLAG=" + (process.env.AUDIT_CAPTURED_BY_PARENT || ""));',
+        ].join(' '),
+      ]);
+      const noisyRun = noisyCapture.finish({ exitCode: 1 });
+      assert.ok(noisyRun, 'noisyCapture.finish() should return a record');
+      assert.ok(
+        noisyRun.errorHighlights.some((h) => h.includes('FATAL ERROR: Reached heap limit')),
+        'Late FATAL ERROR must be preserved in errorHighlights after 20 noisy stderr lines'
+      );
+      assert.ok(
+        noisyRun.errorHighlights.some((h) => h.includes('❌ [azure-cost-report] Failed')),
+        'Late ❌ failure line must be preserved in errorHighlights after 20 noisy stderr lines'
+      );
+      assert.ok(
+        fs.readFileSync(path.join(tmpDir, noisyRun.logFile), 'utf8').includes('PARENT_FLAG=1'),
+        'AUDIT_CAPTURED_BY_PARENT=1 must be injected while a parent capture is active'
+      );
+
+      const outsideFlagCheck = spawnSync(
+        process.execPath,
+        ['-e', 'console.log(process.env.AUDIT_CAPTURED_BY_PARENT || "UNSET")'],
+        { encoding: 'utf8' }
+      );
+      capturedEnvInChild = (outsideFlagCheck.stdout || '').trim();
+      assert.strictEqual(
+        capturedEnvInChild,
+        'UNSET',
+        'AUDIT_CAPTURED_BY_PARENT must remain unset outside active captures'
+      );
+    } finally {
+      noisyCapture.finish({ exitCode: 1 });
+      if (prevParentFlag === undefined) {
+        delete process.env.AUDIT_CAPTURED_BY_PARENT;
+      } else {
+        process.env.AUDIT_CAPTURED_BY_PARENT = prevParentFlag;
+      }
+    }
+
+    // 9. Test dead-PID *.started.json crash-marker recovery via readAuditWindow()
+    const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+    assert.ok(deadChild.pid, 'Expected spawned helper process to return a PID');
+    const crashRunId = '2026-12-21_azure-cost-report_crash-test';
+    const crashRelLog = path.join('raw', `${crashRunId}.log`);
+    const crashStartedAt = new Date(Date.now() - 120_000).toISOString();
+    fs.writeFileSync(
+      path.join(tmpDir, crashRelLog),
+      'Starting Azure Cost Report Pipeline\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'raw', `${crashRunId}.started.json`),
+      JSON.stringify({
+        runId: crashRunId,
+        jobName: 'azure-cost-report',
+        command: 'src/azure_cost_report/index.ts',
+        startedAt: crashStartedAt,
+        pid: deadChild.pid,
+        logFile: crashRelLog,
+      }),
+      'utf8'
+    );
+
+    const recoveredWindow = readAuditWindow(Date.now() - 3_600_000, Date.now() + 60_000);
+    const recoveredRun = recoveredWindow.runs.find((r) => r.runId === crashRunId);
+    assert.ok(recoveredRun, 'readAuditWindow() must recover dead-PID started.json marker');
+    assert.strictEqual(recoveredRun.status, 'FAIL');
+    assert.strictEqual(recoveredRun.exitCode, -1);
+    assert.ok(
+      recoveredRun.errorHighlights.some((h) => h.includes('FATAL ERROR: Reached heap limit')),
+      'Recovered crash record must extract FATAL ERROR highlight from raw log'
+    );
+    assert.ok(
+      recoveredRun.summaryNote?.includes('OOM crash'),
+      'Recovered crash record summaryNote must describe unexpected termination/OOM crash'
+    );
+
+    const crashedDigest = buildDailyLogDigest({
+      runs: [...healthyRuns, recoveredRun],
+      emails: windowData.emails,
+      windowStart: baseWindowStart,
+      windowEnd: baseWindowEnd,
+      auditDir: tmpDir,
+      attachLogs: false,
+    });
+    assert.strictEqual(
+      crashedDigest.healthStatus,
+      'ACTION REQUIRED',
+      'Digest must classify a recovered crashed standalone run as ACTION REQUIRED'
+    );
 
     console.log('✓ All logging & email audit self-check assertions passed.');
   } finally {

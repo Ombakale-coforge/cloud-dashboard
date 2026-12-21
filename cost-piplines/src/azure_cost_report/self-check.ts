@@ -6,10 +6,10 @@
 import assert from 'node:assert';
 import { normalizeTransaction } from './data-loader.ts';
 import { calculateReports, round, safeDivide } from './analytics.ts';
-import { computeInsertChunkSize, chunk } from './report-service.ts';
+import { computeInsertChunkSize, chunk, failStaleReportRuns } from './report-service.ts';
 import { UsageTransaction } from './types.ts';
 
-export function runSelfCheck(): void {
+export async function runSelfCheck(): Promise<void> {
     console.log('Running azure_cost_report self-check tests...');
 
     // 1. Test normalizeTransaction
@@ -205,9 +205,46 @@ export function runSelfCheck(): void {
     });
     assert.deepStrictEqual(splitReports, reports, 'Pre-aggregated rows must match raw daily rows across all 17 reports');
 
+    // 5. Test failStaleReportRuns (empty & stale rows) with mock Prisma client
+    let emptyUpdateCalls = 0;
+    const emptyMockPrisma = {
+        azureReportRun: {
+            findMany: async () => [],
+            updateMany: async () => {
+                emptyUpdateCalls++;
+                return { count: 0 };
+            },
+        },
+    } as any;
+    const emptyIds = await failStaleReportRuns(emptyMockPrisma);
+    assert.deepStrictEqual(emptyIds, []);
+    assert.strictEqual(emptyUpdateCalls, 0, 'Must not call updateMany when no stale runs exist');
+
+    let updatedArgs: any = null;
+    const staleMockPrisma = {
+        azureReportRun: {
+            findMany: async () => [{ id: 2 }, { id: 3 }],
+            updateMany: async (args: any) => {
+                updatedArgs = args;
+                return { count: 2 };
+            },
+        },
+    } as any;
+    const staleIds = await failStaleReportRuns(staleMockPrisma);
+    assert.deepStrictEqual(staleIds, [2, 3]);
+    assert.deepStrictEqual(updatedArgs?.where, { id: { in: [2, 3] }, status: 'started' });
+    assert.strictEqual(updatedArgs?.data?.status, 'failed');
+    assert.ok(
+        String(updatedArgs?.data?.errorMessage || '').includes('OOM crash'),
+        'Stale run errorMessage must explain unexpected termination/OOM crash'
+    );
+
     console.log('✓ All 17 report calculations and assertions passed successfully.');
 }
 
-if (process.argv[1] && process.argv[1].endsWith('self-check.ts')) {
-    runSelfCheck();
+if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('self-check.ts')) {
+    runSelfCheck().catch((err) => {
+        console.error('❌ azure_cost_report self-check failed:', err);
+        process.exit(1);
+    });
 }

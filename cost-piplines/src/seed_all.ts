@@ -199,12 +199,14 @@ async function runScriptStep(scriptPath: string, args: string[] = []): Promise<v
   if (fs.existsSync(TSX_CLI)) {
     await runChildWithCapture(process.execPath, [TSX_CLI, fullPath, ...args], {
       cwd: ROOT_DIR,
+      requireOutput: true,
     });
     return;
   }
 
   await runChildWithCapture('npx', ['tsx', fullPath, ...args], {
     cwd: ROOT_DIR,
+    requireOutput: true,
   });
 }
 
