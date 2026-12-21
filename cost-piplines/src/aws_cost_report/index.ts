@@ -506,7 +506,7 @@ export async function seedAwsReports(): Promise<{ success: boolean; message: str
 }
 
 // Auto-run if executed directly as a script
-if (process.argv[1] && process.argv[1].endsWith('aws_cost_report/index.ts')) {
+if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('aws_cost_report/index.ts')) {
   seedAwsReports()
     .then(() => process.exit(0))
     .catch((err) => {

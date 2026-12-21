@@ -246,7 +246,7 @@ export async function runIngestionPipeline(): Promise<void> {
 }
 
 // Direct execution entrypoint
-if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].endsWith('focus-export/index.ts')) {
+if (typeof process !== 'undefined' && process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('focus-export/index.ts')) {
     runIngestionPipeline().catch(async (err) => {
         logger.error('Fatal error in pipeline runner', { message: err.message, stack: err.stack });
         try {

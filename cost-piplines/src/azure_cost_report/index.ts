@@ -129,7 +129,7 @@ export async function runAzureCostReportPipeline(): Promise<ReportRunSummary> {
 }
 
 // Auto-run if executed as a script
-if (process.argv[1] && process.argv[1].endsWith('azure_cost_report/index.ts')) {
+if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('azure_cost_report/index.ts')) {
     runAzureCostReportPipeline().catch((err) => {
         console.error('Fatal error in Azure Cost Report Pipeline:', err);
         process.exit(1);
