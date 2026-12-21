@@ -37,6 +37,8 @@ export function runSelfCheck(): void {
     assert.strictEqual(tx.subscription, 'sub-guid-1234', 'Falls back to subscriptionId when name is null');
     assert.strictEqual(tx.creditEligible, 'Yes');
     assert.strictEqual(tx.consumedService, 'Virtual Machines');
+    assert.strictEqual(normalizeTransaction({ ...rawSample, isCreditEligible: 1 }).creditEligible, 'Yes');
+    assert.strictEqual(normalizeTransaction({ ...rawSample, isCreditEligible: 0 }).creditEligible, 'No');
 
     // 2. Test computeInsertChunkSize and chunking against SQL Server parameter limit
     const chunk3 = computeInsertChunkSize(3);
@@ -190,6 +192,18 @@ export function runSelfCheck(): void {
 
     // Volatility check
     assert.strictEqual(reports.volatility.length, 2);
+
+    // Pre-aggregation equivalence check (splitting one row into two daily rows with same dimensions yields identical reports)
+    const splitTransactions: UsageTransaction[] = [
+        { ...sampleTransactions[0], cost: 40 },
+        { ...sampleTransactions[0], cost: 60 },
+        ...sampleTransactions.slice(1),
+    ];
+    const splitReports = calculateReports(splitTransactions, {
+        anomalyThresholdPercent: 15,
+        anomalyRollingMonths: 3,
+    });
+    assert.deepStrictEqual(splitReports, reports, 'Pre-aggregated rows must match raw daily rows across all 17 reports');
 
     console.log('✓ All 17 report calculations and assertions passed successfully.');
 }
