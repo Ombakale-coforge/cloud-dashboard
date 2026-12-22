@@ -20,10 +20,16 @@ async function runScript(scriptPath: string, args: string[] = []): Promise<void>
   const fullPath = path.join(rootDir, scriptPath);
   console.log(`\n▶ [Cron Job] Running: npx tsx ${scriptPath}${args.length ? ` ${args.join(' ')}` : ''}`);
   if (fs.existsSync(TSX_CLI)) {
-    await runChildWithCapture(process.execPath, [TSX_CLI, fullPath, ...args], { cwd: rootDir });
+    await runChildWithCapture(process.execPath, [TSX_CLI, fullPath, ...args], {
+      cwd: rootDir,
+      requireOutput: true,
+    });
     return;
   }
-  await runChildWithCapture('npx', ['tsx', fullPath, ...args], { cwd: rootDir });
+  await runChildWithCapture('npx', ['tsx', fullPath, ...args], {
+    cwd: rootDir,
+    requireOutput: true,
+  });
 }
 
 async function main() {

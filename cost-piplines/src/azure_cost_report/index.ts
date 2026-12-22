@@ -20,7 +20,9 @@ import {
     saveReportData,
     completeReportRun,
     failReportRun,
+    failStaleReportRuns,
 } from './report-service.ts';
+import { startPipelineRunCapture } from '../logging/auditLogger.ts';
 import { ReportRunSummary } from './types.ts';
 
 export async function runAzureCostReportPipeline(): Promise<ReportRunSummary> {
@@ -37,6 +39,20 @@ export async function runAzureCostReportPipeline(): Promise<ReportRunSummary> {
     let reportRunId: number | null = null;
 
     try {
+        try {
+            const staleIds = await failStaleReportRuns(prisma);
+            if (staleIds.length > 0) {
+                logger.warn(
+                    `Marked ${staleIds.length} stale started report run(s) as failed: ${staleIds.join(', ')}`,
+                    { staleRunIds: staleIds }
+                );
+            }
+        } catch (staleErr) {
+            logger.warn('Failed to clean up stale started report runs', {
+                message: staleErr instanceof Error ? staleErr.message : String(staleErr),
+            });
+        }
+
         // Step 1: Create tracking entry in azure_report_runs
         reportRunId = await createReportRun(runStamp, prisma);
         logger.info(`Created report run #${reportRunId} with runStamp ${runStamp}`);
@@ -130,8 +146,27 @@ export async function runAzureCostReportPipeline(): Promise<ReportRunSummary> {
 
 // Auto-run if executed as a script
 if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('azure_cost_report/index.ts')) {
-    runAzureCostReportPipeline().catch((err) => {
-        console.error('Fatal error in Azure Cost Report Pipeline:', err);
-        process.exit(1);
+    const runCapture = startPipelineRunCapture('azure-cost-report', {
+        command: 'src/azure_cost_report/index.ts',
+        enabled: process.env.AUDIT_CAPTURED_BY_PARENT !== '1',
     });
+    let exitCode = 0;
+    let summaryNote: string | undefined;
+
+    runAzureCostReportPipeline()
+        .then((summary) => {
+            summaryNote = `Run #${summary.runId}: ${summary.transactionCount} aggregated rows across ${summary.months.length} month(s)`;
+        })
+        .catch((err) => {
+            exitCode = 1;
+            const msg = err instanceof Error ? err.message : String(err);
+            summaryNote = `Failed: ${msg.split('\n')[0]}`;
+            console.error('Fatal error in Azure Cost Report Pipeline:', err);
+        })
+        .finally(() => {
+            runCapture.finish({ exitCode, summaryNote });
+            if (exitCode !== 0) {
+                process.exit(exitCode);
+            }
+        });
 }

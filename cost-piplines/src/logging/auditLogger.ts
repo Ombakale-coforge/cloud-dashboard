@@ -78,8 +78,80 @@ export interface PipelineRunCapture {
 
 const MAX_HIGHLIGHTS = 15;
 const MAX_HIGHLIGHT_LEN = 300;
-const ERROR_LINE_RE = /❌|(?<![-\w])ERROR(?![-\w])|\bFatal\b|Failed:/i;
+const ERROR_LINE_RE = /❌|(?<![-\w])ERROR(?![-\w])|\bFatal\b|Failed:|out of memory|allocation failed/i;
+const FATAL_EXTRACT_RE = /FATAL ERROR:|out of memory|allocation failed|❌|Failed:|Error:/i;
 const WARN_LINE_RE = /⚠️|\bWARN\b|\bWARNING\b/i;
+
+let activeCaptureDepth = 0;
+
+interface StartedRunMarker {
+  runId: string;
+  jobName: string;
+  command?: string;
+  startedAt: string;
+  pid: number;
+  logFile: string;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function createLogScanner() {
+  let lineCount = 0;
+  let errorCount = 0;
+  let warnCount = 0;
+  const highlights: Array<{ text: string; explicitErr: boolean }> = [];
+
+  return {
+    inspectLine(rawLine: string, isStderr: boolean): void {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      lineCount++;
+
+      const explicitErr = ERROR_LINE_RE.test(trimmed);
+      const isWarn = !explicitErr && WARN_LINE_RE.test(trimmed);
+      const isErr = explicitErr || (isStderr && !isWarn);
+
+      if (isErr) {
+        errorCount++;
+      } else if (isWarn) {
+        warnCount++;
+      }
+
+      if (isErr || isWarn) {
+        const prefix = isStderr && !explicitErr ? '[stderr] ' : '';
+        const snippet = `${prefix}${trimmed}`.slice(0, MAX_HIGHLIGHT_LEN);
+        if (highlights.length < MAX_HIGHLIGHTS) {
+          highlights.push({ text: snippet, explicitErr });
+        } else if (explicitErr) {
+          const lowIdx = highlights.findIndex((h) => !h.explicitErr);
+          if (lowIdx >= 0) {
+            highlights.splice(lowIdx, 1);
+          } else {
+            // Preserve the first 5 explicit errors and roll the trailing 10.
+            highlights.splice(5, 1);
+          }
+          highlights.push({ text: snippet, explicitErr });
+        }
+      }
+    },
+    getStats() {
+      return {
+        lineCount,
+        errorCount,
+        warnCount,
+        errorHighlights: highlights.map((h) => h.text),
+      };
+    },
+  };
+}
 
 export function getAuditDir(): string {
   return process.env.AUDIT_LOG_DIR
@@ -196,6 +268,7 @@ export function startPipelineRunCapture(
 
   const relLogFile = path.join('raw', `${runId}.log`);
   const logPath = path.join(auditDir, relLogFile);
+  const markerPath = path.join(rawDir, `${runId}.started.json`);
 
   let fd: number | null = null;
   try {
@@ -204,38 +277,29 @@ export function startPipelineRunCapture(
     return { runId: '', logPath: '', finish: () => null };
   }
 
+  activeCaptureDepth++;
+
+  try {
+    const marker: StartedRunMarker = {
+      runId,
+      jobName,
+      ...(options?.command ? { command: options.command } : {}),
+      startedAt,
+      pid: process.pid,
+      logFile: relLogFile,
+    };
+    fs.writeFileSync(markerPath, JSON.stringify(marker), 'utf8');
+  } catch {
+    // Non-fatal: continue capturing stdout/stderr even if marker write fails.
+  }
+
   const origStdoutWrite = process.stdout.write.bind(process.stdout);
   const origStderrWrite = process.stderr.write.bind(process.stderr);
 
-  let lineCount = 0;
-  let errorCount = 0;
-  let warnCount = 0;
-  const errorHighlights: string[] = [];
+  const scanner = createLogScanner();
   let stdoutPartial = '';
   let stderrPartial = '';
   let finished = false;
-
-  const inspectLine = (rawLine: string, isStderr: boolean): void => {
-    const trimmed = rawLine.trim();
-    if (!trimmed) return;
-    lineCount++;
-
-    const explicitErr = ERROR_LINE_RE.test(trimmed);
-    const isWarn = !explicitErr && WARN_LINE_RE.test(trimmed);
-    const isErr = explicitErr || (isStderr && !isWarn);
-
-    if (isErr) {
-      errorCount++;
-    } else if (isWarn) {
-      warnCount++;
-    }
-
-    if ((isErr || isWarn) && errorHighlights.length < MAX_HIGHLIGHTS) {
-      const prefix = isStderr && !ERROR_LINE_RE.test(trimmed) ? '[stderr] ' : '';
-      const snippet = `${prefix}${trimmed}`.slice(0, MAX_HIGHLIGHT_LEN);
-      errorHighlights.push(snippet);
-    }
-  };
 
   const captureChunk = (
     chunk: Uint8Array | string,
@@ -259,7 +323,7 @@ export function startPipelineRunCapture(
       }
 
       for (const line of lines) {
-        inspectLine(line, isStderr);
+        scanner.inspectLine(line, isStderr);
       }
     } catch {
       // Never throw from stream tee
@@ -296,17 +360,18 @@ export function startPipelineRunCapture(
     finish(finishOpts: PipelineRunFinishOptions): PipelineRunRecord | null {
       if (finished) return null;
       finished = true;
+      activeCaptureDepth = Math.max(0, activeCaptureDepth - 1);
 
       try {
         process.stdout.write = origStdoutWrite as typeof process.stdout.write;
         process.stderr.write = origStderrWrite as typeof process.stderr.write;
 
         if (stdoutPartial) {
-          inspectLine(stdoutPartial, false);
+          scanner.inspectLine(stdoutPartial, false);
           stdoutPartial = '';
         }
         if (stderrPartial) {
-          inspectLine(stderrPartial, true);
+          scanner.inspectLine(stderrPartial, true);
           stderrPartial = '';
         }
 
@@ -317,6 +382,12 @@ export function startPipelineRunCapture(
             // ignore
           }
           fd = null;
+        }
+
+        try {
+          fs.rmSync(markerPath, { force: true });
+        } catch {
+          // ignore
         }
 
         const endedAtDate = new Date();
@@ -330,6 +401,7 @@ export function startPipelineRunCapture(
           logBytes = 0;
         }
 
+        const stats = scanner.getStats();
         const record: PipelineRunRecord = {
           runId,
           jobName,
@@ -342,10 +414,10 @@ export function startPipelineRunCapture(
           ...(finishOpts.dryRun ? { dryRun: true } : {}),
           logFile: relLogFile,
           logBytes,
-          lineCount,
-          errorCount,
-          warnCount,
-          errorHighlights,
+          lineCount: stats.lineCount,
+          errorCount: stats.errorCount,
+          warnCount: stats.warnCount,
+          errorHighlights: stats.errorHighlights,
           ...(finishOpts.steps && finishOpts.steps.length > 0 ? { steps: finishOpts.steps } : {}),
           ...(finishOpts.summaryNote ? { summaryNote: finishOpts.summaryNote } : {}),
         };
@@ -367,25 +439,34 @@ export function startPipelineRunCapture(
 export function runChildWithCapture(
   command: string,
   args: string[],
-  opts?: { cwd?: string; env?: NodeJS.ProcessEnv; shell?: boolean }
+  opts?: { cwd?: string; env?: NodeJS.ProcessEnv; shell?: boolean; requireOutput?: boolean }
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    const baseEnv = opts?.env ?? process.env;
+    const childEnv =
+      activeCaptureDepth > 0 && baseEnv.AUDIT_CAPTURED_BY_PARENT === undefined
+        ? { ...baseEnv, AUDIT_CAPTURED_BY_PARENT: '1' }
+        : baseEnv;
+
     const child = spawn(command, args, {
       cwd: opts?.cwd,
-      env: opts?.env ?? process.env,
+      env: childEnv,
       shell: opts?.shell ?? false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     let stderrTail = '';
+    let outputBytes = 0;
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.length;
       process.stdout.write(chunk);
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
+      outputBytes += chunk.length;
       process.stderr.write(chunk);
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1000);
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4096);
     });
 
     child.on('error', (err) => {
@@ -394,11 +475,26 @@ export function runChildWithCapture(
 
     child.on('close', (code, signal) => {
       if (code === 0) {
+        if (opts?.requireOutput && outputBytes === 0) {
+          reject(
+            new Error(
+              `Command "${command} ${args.join(' ')}" exited 0 with no output — script entrypoint may not have executed`
+            )
+          );
+          return;
+        }
         resolve();
         return;
       }
       const reason = code !== null ? `exit code ${code}` : `signal ${signal ?? 'unknown'}`;
-      const tailMsg = stderrTail.trim() ? `: ${stderrTail.trim().split(/\r?\n/).slice(-3).join(' | ')}` : '';
+      const stderrLines = stripAnsi(stderrTail)
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const priorityLines = stderrLines.filter((l) => FATAL_EXTRACT_RE.test(l));
+      const selectedLines =
+        priorityLines.length > 0 ? priorityLines.slice(-3) : stderrLines.slice(-3);
+      const tailMsg = selectedLines.length > 0 ? `: ${selectedLines.join(' | ')}` : '';
       reject(new Error(`Command "${command} ${args.join(' ')}" failed with ${reason}${tailMsg}`));
     });
   });
@@ -462,6 +558,69 @@ export function readAuditWindow(
       if (Number.isFinite(t) && t >= startMs && t <= endMs) {
         emails.push(e);
       }
+    }
+  }
+
+  // Recover crashed runs whose process exited natively (e.g. V8 OOM / SIGKILL) before finish() could run.
+  const rawDir = path.join(auditDir, 'raw');
+  if (fs.existsSync(rawDir)) {
+    const knownRunIds = new Set(runs.map((r) => r.runId));
+    try {
+      for (const entry of fs.readdirSync(rawDir)) {
+        if (!entry.endsWith('.started.json')) continue;
+        try {
+          const marker = JSON.parse(
+            fs.readFileSync(path.join(rawDir, entry), 'utf8')
+          ) as StartedRunMarker;
+          if (!marker?.runId || knownRunIds.has(marker.runId)) continue;
+
+          const t = Date.parse(marker.startedAt);
+          if (!Number.isFinite(t) || t < startMs || t > endMs) continue;
+          if (isProcessAlive(marker.pid)) continue;
+
+          const rawLogPath = path.isAbsolute(marker.logFile)
+            ? marker.logFile
+            : path.join(auditDir, marker.logFile);
+          let logBytes = 0;
+          let endedAtMs = t;
+          const scanner = createLogScanner();
+
+          if (fs.existsSync(rawLogPath)) {
+            const stat = fs.statSync(rawLogPath);
+            logBytes = stat.size;
+            endedAtMs = Math.max(t, stat.mtimeMs);
+            const rawText = fs.readFileSync(rawLogPath, 'utf8');
+            for (const line of stripAnsi(rawText).split(/\r?\n/)) {
+              scanner.inspectLine(line, false);
+            }
+          }
+
+          const stats = scanner.getStats();
+          runs.push({
+            runId: marker.runId,
+            jobName: marker.jobName,
+            ...(marker.command ? { command: marker.command } : {}),
+            startedAt: marker.startedAt,
+            endedAt: new Date(endedAtMs).toISOString(),
+            durationMs: Math.max(0, endedAtMs - t),
+            status: 'FAIL',
+            exitCode: -1,
+            logFile: marker.logFile,
+            logBytes,
+            lineCount: stats.lineCount,
+            errorCount: Math.max(1, stats.errorCount),
+            warnCount: stats.warnCount,
+            errorHighlights: stats.errorHighlights,
+            summaryNote:
+              'Process terminated unexpectedly before finishing (e.g. V8 OOM crash or SIGKILL)',
+          });
+          knownRunIds.add(marker.runId);
+        } catch {
+          // Skip malformed crash marker defensively
+        }
+      }
+    } catch {
+      // Ignore directory read errors
     }
   }
 

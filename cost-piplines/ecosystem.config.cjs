@@ -30,6 +30,7 @@ module.exports = {
       error_file: 'logs/cron-data-refresh-error.log',
       env: {
         NODE_ENV: 'production',
+        NODE_OPTIONS: '--max-old-space-size=4096',
       },
     },
     {
