@@ -4,6 +4,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/lib/auth";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import { azureInrToUsd, formatAzureUsd } from "@/lib/azureCurrency";
 import {
   AlertTriangle,
@@ -415,6 +416,7 @@ export function MyAccountsBudgetTab() {
 
   return (
     <div className="space-y-6">
+      <DataFreshnessBanner provider="aws-azure" />
       {/* Top Intro & Action Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>

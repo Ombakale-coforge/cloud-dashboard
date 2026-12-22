@@ -1,6 +1,11 @@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { BarChart3, Layers, LayoutGrid, Boxes } from "lucide-react";
+import { BarChart3, Layers, LayoutGrid, Boxes, Clock } from "lucide-react";
+import {
+    useDataFreshness,
+    formatFreshnessShort,
+    formatFreshnessFull,
+} from "@/lib/useDataFreshness";
 
 export type Provider = "aws" | "azure" | "gcp";
 
@@ -33,9 +38,11 @@ export interface NavbarProps {
 export function Navbar({
     activeProvider = "aws",
     onProviderChange = () => { },
+    selectedAwsAccount,
 }: NavbarProps) {
     const location = useLocation();
     const navigate = useNavigate();
+    const { freshness } = useDataFreshness();
     const isLinkedAccounts = location.pathname.startsWith("/linked-accounts");
     const isSubscriptions = location.pathname.startsWith("/azure/subscriptions") || location.pathname.startsWith("/azure/linked-accounts");
     const isGcpProjects = location.pathname.startsWith("/gcp/projects");
@@ -83,15 +90,72 @@ export function Navbar({
                             Cloud Cost Intelligence
                         </Link>
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {isInventory
-                            ? "Multi-Cloud Resource Inventory"
-                            : activeProvider === "aws"
-                            ? "Live AWS Cost Analytics"
-                            : activeProvider === "azure"
-                            ? "Live Azure Cost Analytics · Coforge Limited (EnterpriseMaster-PROD-GBL)"
-                            : "Live GCP Cost & BigQuery Analytics"}
-                    </p>
+                    <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {isInventory
+                                ? "Multi-Cloud Resource Inventory"
+                                : activeProvider === "aws"
+                                ? "AWS Cost Analytics"
+                                : activeProvider === "azure"
+                                ? "Azure Cost Analytics · Coforge Limited (EnterpriseMaster-PROD-GBL)"
+                                : "GCP Cost & BigQuery Analytics"}
+                        </p>
+                        {freshness && !isInventory && (() => {
+                            if (activeProvider === "aws") {
+                                const acc = selectedAwsAccount ? freshness.aws.accounts[selectedAwsAccount] : undefined;
+                                const ts = acc?.lastUpdatedAt || freshness.aws.lastUpdatedAt;
+                                return (
+                                    <span
+                                        className="inline-flex items-center gap-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800 px-2 py-0.5 text-[10px] font-medium font-mono text-amber-700 dark:text-amber-300"
+                                        title={`AWS · ${freshness.aws.schedule}\nLast updated: ${formatFreshnessFull(ts)}`}
+                                    >
+                                        <Clock className="w-2.5 h-2.5" />
+                                        {ts ? formatFreshnessShort(ts) : "Daily midnight sync"}
+                                    </span>
+                                );
+                            }
+                            if (activeProvider === "azure") {
+                                const ts = freshness.azure.lastUpdatedAt;
+                                const tip = [
+                                    `Azure · ${freshness.azure.schedule}`,
+                                    `Cost report: ${formatFreshnessFull(freshness.azure.costReportAt)}`,
+                                    `FOCUS ingestion: ${formatFreshnessFull(freshness.azure.ingestionAt)}`,
+                                    `Budgets sync: ${formatFreshnessFull(freshness.azure.budgetsSyncedAt)}`,
+                                ].join("\n");
+                                return (
+                                    <span
+                                        className="inline-flex items-center gap-1 rounded-full bg-sky-50 dark:bg-sky-950/40 border border-sky-200/80 dark:border-sky-800 px-2 py-0.5 text-[10px] font-medium font-mono text-sky-700 dark:text-sky-300"
+                                        title={tip}
+                                    >
+                                        <Clock className="w-2.5 h-2.5" />
+                                        {ts ? formatFreshnessShort(ts) : "Daily midnight sync"}
+                                    </span>
+                                );
+                            }
+                            const gcp = freshness.gcp;
+                            const dataTs = gcp.latestExportAt || gcp.latestUsageAt;
+                            const isLive = gcp.mode !== "demo";
+                            const tip = [
+                                `GCP · ${gcp.schedule}`,
+                                `Latest billing export: ${formatFreshnessFull(gcp.latestExportAt)}`,
+                                `Latest usage record: ${formatFreshnessFull(gcp.latestUsageAt)}`,
+                                `Checked: ${formatFreshnessFull(gcp.queriedAt)}`,
+                            ].join("\n");
+                            return (
+                                <span
+                                    className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                                    title={tip}
+                                >
+                                    <span className={`h-1.5 w-1.5 rounded-full ${isLive ? "bg-emerald-500" : "bg-amber-400"}`} />
+                                    {isLive
+                                        ? dataTs
+                                            ? `Live BigQuery · Data thru ${formatFreshnessShort(dataTs)}`
+                                            : "Live BigQuery (real-time)"
+                                        : "Demo dataset"}
+                                </span>
+                            );
+                        })()}
+                    </div>
                 </div>
 
                 {/* Main Navigation Links */}

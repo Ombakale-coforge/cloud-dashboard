@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Navbar, type AccountOption } from "@/components/Navbar";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import {
   Card,
   CardContent,
@@ -509,6 +510,7 @@ export function LinkedAccountsPage() {
       />
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        <DataFreshnessBanner provider="aws" selectedAwsAccount={selectedAwsAccount} />
         {/* Section Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-muted/30 pb-3">
           <div className="flex items-center gap-2.5">

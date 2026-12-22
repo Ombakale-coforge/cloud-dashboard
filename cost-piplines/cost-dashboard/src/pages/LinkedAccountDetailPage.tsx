@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, Component, type ReactNode } from "react";
 import { useParams, useSearchParams, Link, useNavigate } from "react-router-dom";
 import { Navbar, type AccountOption } from "@/components/Navbar";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import {
   ArrowLeft,
   Building2,
@@ -520,6 +521,7 @@ function LinkedAccountDetailContent() {
       />
 
       <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+        <DataFreshnessBanner provider="aws" selectedAwsAccount={effectiveRootAccount} />
         {/* Navigation Breadcrumb / Back Link */}
         <div className="flex items-center justify-between">
           <Link

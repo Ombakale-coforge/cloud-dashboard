@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, Component, ReactNode, ErrorInfo } from "r
 import { useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Navbar, type Provider, type AccountOption } from "@/components/Navbar";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import { Sidebar } from "@/components/Sidebar";
 import { KpiCards } from "@/components/KpiCards";
 import { DataTables } from "@/components/DataTables";
@@ -233,6 +234,7 @@ export default function App() {
                 <Navbar
                     activeProvider={activeProvider}
                     onProviderChange={handleProviderChange}
+                    selectedAwsAccount={selectedAwsAccount}
                 />
 
                 {/* Left Hover-Activated Sidebar */}
@@ -248,6 +250,10 @@ export default function App() {
 
                 {/* Main Dashboard Analytics */}
                 <main className="mx-auto max-w-[1600px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+                    <DataFreshnessBanner
+                        provider={activeProvider === "aws" ? "aws" : "azure"}
+                        selectedAwsAccount={selectedAwsAccount}
+                    />
                     <ErrorBoundary>
                         {activeProvider === "aws" ? (
                             <>

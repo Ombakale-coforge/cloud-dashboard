@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Navbar } from '@/components/Navbar';
+import { DataFreshnessBanner } from '@/components/DataFreshnessBanner';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -338,6 +339,7 @@ export function GcpDashboardPage() {
       <Navbar activeProvider="gcp" />
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+        <DataFreshnessBanner provider="gcp" />
         {/* Header Title, Currency Toggle & Diagnostic Action */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>

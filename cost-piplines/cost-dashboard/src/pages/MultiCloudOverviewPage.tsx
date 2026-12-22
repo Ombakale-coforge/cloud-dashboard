@@ -4,9 +4,15 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import { AdminRequestsModal } from "@/components/AdminRequestsModal";
 import { ManualBudgetAlertsSection } from "@/components/ManualBudgetAlertsSection";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import { useAccountRequests } from "@/lib/useAccountRequests";
 import { useAuth } from "@/lib/auth";
 import { useCsv } from "@/lib/useCsv";
+import {
+  useDataFreshness,
+  formatFreshnessShort,
+  formatFreshnessFull,
+} from "@/lib/useDataFreshness";
 import { formatAzureUsd, azureInrToUsd } from "@/lib/azureCurrency";
 import type { AccountOption } from "@/components/Navbar";
 import type {
@@ -37,6 +43,7 @@ import {
   ChevronRight,
   UserPlus,
   Sparkles,
+  Clock,
 } from "lucide-react";
 
 interface AzureGovernanceSummary {
@@ -444,6 +451,7 @@ function TopExceededTable({
 export function MultiCloudOverviewPage() {
   const navigate = useNavigate();
   const { user, logout, isAdmin } = useAuth();
+  const { freshness, refresh: refreshFreshness } = useDataFreshness();
   const { records } = useAccountRequests();
   const [isAdminRequestsOpen, setIsAdminRequestsOpen] = useState(false);
 
@@ -1004,7 +1012,10 @@ export function MultiCloudOverviewPage() {
     setSyncingAzure(true);
     try {
       const res = await fetch("/api/azure/budgets/sync", { method: "POST" });
-      if (res.ok) loadAzureData();
+      if (res.ok) {
+        loadAzureData();
+        refreshFreshness();
+      }
     } catch {
       // ignore
     } finally {
@@ -1117,6 +1128,7 @@ export function MultiCloudOverviewPage() {
         {/* MULTI-CLOUD EXECUTIVE COMMAND CENTER (AWS | AZURE | GCP)          */}
         {/* ================================================================= */}
         <main className="flex-1 p-4 sm:p-5 space-y-5">
+          <DataFreshnessBanner provider="all" selectedAwsAccount={selectedAwsAccount} />
           {isAdmin && (allAwsExceeded.length + allAzureExceeded.length + allGcpExceeded.length) > 0 && (
             <button
               type="button"
@@ -1167,8 +1179,28 @@ export function MultiCloudOverviewPage() {
                 </button>
               </div>
 
-              {/* Row 2: Account Controls */}
-              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+              {/* Row 2: Data Freshness & Account Controls */}
+              <div className="flex items-center justify-between gap-1.5 pt-0.5 flex-wrap">
+                {(() => {
+                  const awsAccFresh = freshness?.aws?.accounts?.[selectedAwsAccount];
+                  const awsTs = awsAccFresh?.lastUpdatedAt || freshness?.aws?.lastUpdatedAt;
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1 text-[10px] font-medium font-mono text-slate-500 dark:text-slate-400 truncate"
+                      title={
+                        awsTs
+                          ? `AWS (${awsAccFresh?.name || selectedAwsAccount})\nSchedule: ${freshness?.aws?.schedule || "Daily (Midnight)"}\nLast updated: ${formatFreshnessFull(awsTs)}`
+                          : "AWS daily midnight sync"
+                      }
+                    >
+                      <Clock className="w-3 h-3 text-amber-500 shrink-0" />
+                      <span className="truncate">
+                        {awsTs ? formatFreshnessShort(awsTs) : "Daily midnight sync"}
+                      </span>
+                    </span>
+                  );
+                })()}
+                <div className="flex items-center gap-1.5 ml-auto">
                 {awsAccounts.length > 1 && (
                   <div className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 border border-slate-200/80 dark:border-slate-700">
                     {awsAccounts.map((acc) => {
@@ -1202,6 +1234,7 @@ export function MultiCloudOverviewPage() {
                   <Layers className="w-3 h-3 text-indigo-500" />
                   <span>Accounts</span>
                 </button>
+                </div>
               </div>
             </div>
 
@@ -1323,8 +1356,30 @@ export function MultiCloudOverviewPage() {
                 </button>
               </div>
 
-              {/* Row 2: Secondary Action Controls */}
-              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+              {/* Row 2: Data Freshness & Secondary Action Controls */}
+              <div className="flex items-center justify-between gap-1.5 pt-0.5 flex-wrap">
+                {(() => {
+                  const az = freshness?.azure;
+                  const azTs = az?.lastUpdatedAt;
+                  const tipLines = [
+                    `Azure · Schedule: ${az?.schedule || "Daily (Midnight)"}`,
+                    `Cost report: ${formatFreshnessFull(az?.costReportAt)}`,
+                    `FOCUS ingestion: ${formatFreshnessFull(az?.ingestionAt)}`,
+                    `Budgets sync: ${formatFreshnessFull(az?.budgetsSyncedAt)}`,
+                  ].join("\n");
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1 text-[10px] font-medium font-mono text-slate-500 dark:text-slate-400 truncate"
+                      title={tipLines}
+                    >
+                      <Clock className="w-3 h-3 text-sky-500 shrink-0" />
+                      <span className="truncate">
+                        {azTs ? formatFreshnessShort(azTs) : "Daily midnight sync"}
+                      </span>
+                    </span>
+                  );
+                })()}
+                <div className="flex items-center gap-1.5 ml-auto">
                 <button
                   onClick={handleSyncAzureBudgets}
                   disabled={syncingAzure}
@@ -1343,6 +1398,7 @@ export function MultiCloudOverviewPage() {
                   <Layers className="w-3 h-3 text-sky-500" />
                   <span>Subscriptions</span>
                 </button>
+                </div>
               </div>
             </div>
 
@@ -1464,8 +1520,39 @@ export function MultiCloudOverviewPage() {
                 </button>
               </div>
 
-              {/* Row 2: Secondary Action Controls */}
-              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+              {/* Row 2: Data Freshness & Secondary Action Controls */}
+              <div className="flex items-center justify-between gap-1.5 pt-0.5 flex-wrap">
+                {(() => {
+                  const gcp = freshness?.gcp;
+                  const dataTs = gcp?.latestExportAt || gcp?.latestUsageAt;
+                  const isLive = gcp?.mode !== "demo";
+                  const tipLines = [
+                    `GCP · ${gcp?.schedule || "Live (Real-time BigQuery)"}`,
+                    `Latest billing export: ${formatFreshnessFull(gcp?.latestExportAt)}`,
+                    `Latest usage record: ${formatFreshnessFull(gcp?.latestUsageAt)}`,
+                    `Checked: ${formatFreshnessFull(gcp?.queriedAt)}`,
+                  ].join("\n");
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-500 dark:text-slate-400 truncate"
+                      title={tipLines}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          isLive ? "bg-emerald-500" : "bg-amber-400"
+                        }`}
+                      />
+                      <span className="truncate font-mono">
+                        {isLive
+                          ? dataTs
+                            ? `Live · ${formatFreshnessShort(dataTs)}`
+                            : "Live BigQuery (real-time)"
+                          : "Demo dataset"}
+                      </span>
+                    </span>
+                  );
+                })()}
+                <div className="flex items-center gap-1.5 ml-auto">
                 <button
                   onClick={() => navigate("/gcp/projects")}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap"
@@ -1473,6 +1560,7 @@ export function MultiCloudOverviewPage() {
                   <Layers className="w-3 h-3 text-blue-500" />
                   <span>Projects</span>
                 </button>
+                </div>
               </div>
             </div>
 

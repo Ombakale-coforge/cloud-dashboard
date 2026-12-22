@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { useParams, useSearchParams, Link } from "react-router-dom";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import {
   ArrowLeft,
   ShieldCheck,
@@ -411,6 +412,7 @@ export function AzureSubscriptionDetailPage() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        <DataFreshnessBanner provider="azure" />
         {/* Subscription Identity Card */}
         <Card className="border border-muted/40 shadow-sm bg-card/60 backdrop-blur-md">
           <div className="p-5 flex flex-col md:flex-row md:items-start md:justify-between gap-4">

@@ -14,6 +14,7 @@ import gcpRoutes from './routes/gcp.ts';
 import inventoryRoutes from './routes/inventory.ts';
 import chatRoutes from './routes/chat.ts';
 import budgetRoutes from './routes/budgets.ts';
+import freshnessRoutes from './routes/freshness.ts';
 import { warmAzureOwnershipCache } from './services/accountOwnershipService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,6 +39,7 @@ app.use('/api/gcp', gcpRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/budgets', budgetRoutes);
+app.use('/api/data-freshness', freshnessRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {

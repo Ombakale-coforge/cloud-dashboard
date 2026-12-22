@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from "react";
 import { Link } from "react-router-dom";
 import { Navbar } from "@/components/Navbar";
+import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import {
   Card,
   CardContent,
@@ -263,6 +264,7 @@ export function AzureSubscriptionsPage() {
       <Navbar activeProvider="azure" />
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        <DataFreshnessBanner provider="azure" />
         {/* Section Header (No Scope selector needed for Azure FOCUS storage export) */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-muted/30 pb-3">
           <div className="flex items-center gap-2.5">
