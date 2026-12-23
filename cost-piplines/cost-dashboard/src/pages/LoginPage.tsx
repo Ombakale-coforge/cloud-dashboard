@@ -33,6 +33,7 @@ export function LoginPage() {
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const ssoUserParam = params.get("sso_user");
+    const ssoCodeParam = params.get("sso_code");
     const ssoErrorParam = params.get("sso_error");
 
     if (ssoErrorParam) {
@@ -40,26 +41,39 @@ export function LoginPage() {
       setSsoError(`Microsoft SSO Error: ${decodedError}`);
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (ssoUserParam) {
-      try {
-        let ssoUser: any;
+      (async () => {
         try {
-          ssoUser = JSON.parse(ssoUserParam);
-        } catch {
-          ssoUser = JSON.parse(decodeURIComponent(ssoUserParam));
+          let ssoUser: any;
+          try {
+            ssoUser = JSON.parse(ssoUserParam);
+          } catch {
+            ssoUser = JSON.parse(decodeURIComponent(ssoUserParam));
+          }
+          window.history.replaceState({}, document.title, window.location.pathname);
+
+          // Establish the httpOnly cd_session cookie via a first-party same-origin POST
+          if (ssoCodeParam) {
+            await fetch("/api/auth/sso-exchange", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              credentials: "include",
+              body: JSON.stringify({ code: ssoCodeParam }),
+            }).catch(() => {});
+          }
+
+          setAuthenticatedUser(ssoUser);
+          if (ssoUser.role === "admin") {
+            navigate("/", { replace: true });
+          } else if (ssoUser.role === "owner" || ssoUser.redirectUrl) {
+            navigate(ssoUser.redirectUrl || "/linked-accounts", { replace: true });
+          } else {
+            navigate("/newrequest", { replace: true });
+          }
+        } catch (err) {
+          console.error("Failed to parse SSO user payload:", err);
+          setSsoError("Failed to complete Single Sign-On session.");
         }
-        setAuthenticatedUser(ssoUser);
-        window.history.replaceState({}, document.title, window.location.pathname);
-        if (ssoUser.role === "admin") {
-          navigate("/", { replace: true });
-        } else if (ssoUser.role === "owner" || ssoUser.redirectUrl) {
-          navigate(ssoUser.redirectUrl || "/linked-accounts", { replace: true });
-        } else {
-          navigate("/newrequest", { replace: true });
-        }
-      } catch (err) {
-        console.error("Failed to parse SSO user payload:", err);
-        setSsoError("Failed to complete Single Sign-On session.");
-      }
+      })();
     }
   }, [setAuthenticatedUser, navigate]);
 

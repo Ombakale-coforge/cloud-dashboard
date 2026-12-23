@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { randomBytes } from 'node:crypto';
 import { prisma } from '../db.ts';
 import { verifyPassword } from '../auth/password.ts';
 import { signToken } from '../auth/jwt.ts';
@@ -14,6 +15,22 @@ dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
 
 const router = Router();
+
+// Short-lived one-time SSO exchange codes so the frontend can establish the httpOnly
+// cd_session cookie via a first-party same-origin POST (survives cross-site 302
+// redirects and host/proxy mismatches).
+const ssoExchangeCodes = new Map<string, { token: string; expiresAt: number }>();
+const SSO_CODE_TTL_MS = 2 * 60 * 1000;
+
+function issueSsoExchangeCode(token: string): string {
+  const now = Date.now();
+  for (const [k, v] of ssoExchangeCodes.entries()) {
+    if (v.expiresAt <= now) ssoExchangeCodes.delete(k);
+  }
+  const code = randomBytes(24).toString('base64url');
+  ssoExchangeCodes.set(code, { token, expiresAt: now + SSO_CODE_TTL_MS });
+  return code;
+}
 
 const DEFAULT_ADMIN_EMAILS = [
   'dashboard-admin@coforge.com',
@@ -587,22 +604,22 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
       ownedAccounts: compactOwnedAccounts,
     };
 
-    setSessionCookie(
-      res,
-      signToken({
-        sub: String(authPayload.id),
-        email: authPayload.email,
-        name: authPayload.name,
-        role: authPayload.role,
-        department: authPayload.department,
-        redirectUrl: authPayload.redirectUrl,
-        ownedAccounts: authPayload.ownedAccounts,
-      }),
-      req
-    );
+    const sessionToken = signToken({
+      sub: String(authPayload.id),
+      email: authPayload.email,
+      name: authPayload.name,
+      role: authPayload.role,
+      department: authPayload.department,
+      redirectUrl: authPayload.redirectUrl,
+      ownedAccounts: authPayload.ownedAccounts,
+    });
 
+    setSessionCookie(res, sessionToken, req);
+
+    const ssoCode = issueSsoExchangeCode(sessionToken);
     const targetUrl = new URL(returnUrl, baseUrl);
     targetUrl.searchParams.set('sso_user', JSON.stringify(authPayload));
+    targetUrl.searchParams.set('sso_code', ssoCode);
     return res.redirect(targetUrl.toString());
   } catch (err: any) {
     console.error('Azure SSO callback exception:', err);
@@ -610,6 +627,21 @@ router.get('/azure/callback', async (req: Request, res: Response) => {
     targetUrl.searchParams.set('sso_error', err.message || 'SSO authentication error');
     return res.redirect(targetUrl.toString());
   }
+});
+
+// First-party exchange of the one-time SSO code for the httpOnly cd_session cookie
+router.post('/sso-exchange', (req: Request, res: Response) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  if (!code) {
+    return res.status(400).json({ error: 'MISSING_CODE', message: 'SSO exchange code is required.' });
+  }
+  const entry = ssoExchangeCodes.get(code);
+  ssoExchangeCodes.delete(code);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    return res.status(401).json({ error: 'INVALID_OR_EXPIRED_CODE', message: 'SSO exchange code is invalid or expired.' });
+  }
+  setSessionCookie(res, entry.token, req);
+  return res.json({ ok: true });
 });
 
 router.post('/logout', (req: Request, res: Response) => {
