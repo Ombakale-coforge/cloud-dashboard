@@ -72,7 +72,7 @@ export function verifyToken(token: string | undefined | null): TokenPayload | nu
 
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload;
     if (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000)) return null;
-    if (payload.role !== 'admin' && payload.role !== 'basic') return null;
+    if (payload.role !== 'admin' && payload.role !== 'owner' && payload.role !== 'basic') return null;
     return payload;
   } catch {
     return null;
