@@ -3,7 +3,7 @@ import { useNavigate, Link } from "react-router-dom";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useAuth } from "@/lib/auth";
+import { useAuth, getAuthHeaders } from "@/lib/auth";
 import { DataFreshnessBanner } from "@/components/DataFreshnessBanner";
 import { azureInrToUsd, formatAzureUsd } from "@/lib/azureCurrency";
 import {
@@ -148,7 +148,10 @@ export function MyAccountsBudgetTab() {
       setSessionExpired(false);
 
       const url = forceRefresh ? "/api/budgets/my-accounts?refresh=true" : "/api/budgets/my-accounts";
-      const res = await fetch(url, { credentials: "include" });
+      const res = await fetch(url, {
+        credentials: "include",
+        headers: getAuthHeaders(),
+      });
 
       if (res.status === 401) {
         setSessionExpired(true);
@@ -321,7 +324,7 @@ export function MyAccountsBudgetTab() {
       setModalError(null);
       const res = await fetch("/api/budgets/my-accounts/budget", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         credentials: "include",
         body: JSON.stringify({
           cloudProvider: editingAccount.cloudProvider,
@@ -370,6 +373,7 @@ export function MyAccountsBudgetTab() {
       const res = await fetch(`/api/budgets/my-accounts/budget/${acc.manualBudget.id}`, {
         method: "DELETE",
         credentials: "include",
+        headers: getAuthHeaders(),
       });
       const data = await res.json();
       if (res.status === 401) {

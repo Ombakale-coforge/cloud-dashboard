@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useAuth } from "@/lib/auth";
+import { useAuth, setAuthToken } from "@/lib/auth";
 import {
   ShieldCheck,
   ArrowRight,
@@ -17,7 +17,10 @@ export function LoginPage() {
   const [redirecting, setRedirecting] = useState(false);
 
   // If already logged in, redirect directly to appropriate portal
+  // (Skip if we are currently handling an incoming SSO callback!)
   React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("sso_user") || params.has("sso_code")) return;
     if (isAuthenticated && user) {
       if (user.role === "admin") {
         navigate("/", { replace: true });
@@ -52,13 +55,20 @@ export function LoginPage() {
           window.history.replaceState({}, document.title, window.location.pathname);
 
           // Establish the httpOnly cd_session cookie via a first-party same-origin POST
+          // and also store the signed JWT as a Bearer fallback in case a proxy/browser drops cookies.
           if (ssoCodeParam) {
-            await fetch("/api/auth/sso-exchange", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              credentials: "include",
-              body: JSON.stringify({ code: ssoCodeParam }),
-            }).catch(() => {});
+            try {
+              const exRes = await fetch("/api/auth/sso-exchange", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "include",
+                body: JSON.stringify({ code: ssoCodeParam }),
+              });
+              if (exRes.ok) {
+                const exData = await exRes.json().catch(() => null);
+                if (exData?.token) setAuthToken(exData.token);
+              }
+            } catch {}
           }
 
           setAuthenticatedUser(ssoUser);

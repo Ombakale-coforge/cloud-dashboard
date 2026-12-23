@@ -37,6 +37,32 @@ interface AuthContextType {
 }
 
 const AUTH_STORAGE_KEY = "cloud_dashboard_session_user";
+const AUTH_TOKEN_KEY = "cloud_dashboard_session_token";
+
+export function setAuthToken(token: string | null) {
+  try {
+    if (token) {
+      localStorage.setItem(AUTH_TOKEN_KEY, token);
+      sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {}
+}
+
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || sessionStorage.getItem(AUTH_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getAuthToken();
+  return token ? { ...(extra || {}), Authorization: `Bearer ${token}` } : { ...(extra || {}) };
+}
 
 function getStoredUser(): User | null {
   try {
@@ -182,6 +208,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = () => {
     setUser(null);
+    setAuthToken(null);
     fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
     try {
       localStorage.removeItem(AUTH_STORAGE_KEY);

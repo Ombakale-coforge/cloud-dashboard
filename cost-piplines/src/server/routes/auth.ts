@@ -641,7 +641,7 @@ router.post('/sso-exchange', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'INVALID_OR_EXPIRED_CODE', message: 'SSO exchange code is invalid or expired.' });
   }
   setSessionCookie(res, entry.token, req);
-  return res.json({ ok: true });
+  return res.json({ ok: true, token: entry.token });
 });
 
 router.post('/logout', (req: Request, res: Response) => {
