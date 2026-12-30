@@ -1389,6 +1389,10 @@ export const MANUAL_AZURE_OWNER_EMAILS = [
   'naveen.venkatesh@coforge.com',
   'ajay.v@coforge.com',
   'rupa.1.m@coforge.com',
+  'rajaram.karri@coforge.com',
+  'sanjaya.kumar@coforge.com',
+  'tejaswini.s@coforge.com',
+  'naveen.gudapudi@coforge.com',
 ];
 export const MANUAL_AZURE_OWNER_SUBSCRIPTIONS = [
   { id: '242dd8c8-40ae-4f2f-8993-472ec2e05438', name: 'LoanaccelMSB' },
